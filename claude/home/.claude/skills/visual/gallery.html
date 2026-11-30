@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Visual gallery</title>
+<link rel="stylesheet" href="kit/visual.css">
+</head>
+<body>
+<main class="vz-page">
+<h1>Visual gallery</h1>
+<p class="vz-lede">One small figure per pattern. Every number here is a stand-in. <code>visual new</code> copies these as starting points.</p>
+
+<figure class="vz-figure" id="gallery-player" data-vz="player" data-illustrative>
+  <figcaption>A request spends two of its four seconds waiting in the queue</figcaption>
+  <svg class="vz-stage" viewBox="0 0 400 190" role="img" aria-label="A request moves from the client to a queue, waits, then reaches the server">
+    <rect class="vz-box" x="10" y="40" width="80" height="64" rx="8"/>
+    <text class="vz-t" x="50" y="64" text-anchor="middle">Client</text>
+    <g id="p-queue">
+      <rect class="vz-box" x="160" y="40" width="80" height="64" rx="8"/>
+      <text class="vz-t" x="200" y="64" text-anchor="middle">Queue</text>
+    </g>
+    <rect class="vz-box" x="310" y="40" width="80" height="64" rx="8"/>
+    <text class="vz-t" x="350" y="64" text-anchor="middle">Server</text>
+    <path id="p-l1" class="vz-line" d="M90 88H160"/>
+    <path id="p-l2" class="vz-line" d="M240 88H310"/>
+    <rect class="vz-box" x="160" y="124" width="80" height="12" rx="4"/>
+    <rect id="p-wait" class="vz-fill-2" x="160" y="124" width="80" height="12" rx="4"/>
+    <text id="p-secs" class="vz-t-muted" x="200" y="164" text-anchor="middle">2 s waiting</text>
+    <circle id="p-dot" class="vz-fill-1" cx="350" cy="88" r="8"/>
+  </svg>
+  <p class="vz-source">Illustrative timings, not measured.</p>
+  <script type="application/json" class="vz-scene">
+  {"duration": 4,
+   "tracks": [
+     {"sel": "#p-dot", "attr": "cx", "keys": [[0, 50], [1, 200], [3, 200], [4, 350]]},
+     {"sel": "#p-secs", "attr": "text", "keys": [[0, "0 s waiting"], [2, "1 s waiting"], [3, "2 s waiting"]]}
+   ],
+   "resize": [{"sel": "#p-wait", "attr": "width", "from": 0, "to": 80, "t0": 1, "t1": 3, "ease": "lin"}],
+   "flow": [{"sel": "#p-l1", "t0": 0, "t1": 1}, {"sel": "#p-l2", "t0": 3, "t1": 4}],
+   "emphasis": [{"sel": "#p-queue", "t0": 1, "t1": 3, "scale": 1.06}]}
+  </script>
+</figure>
+
+<figure class="vz-figure" id="gallery-stepper" data-vz="stepper" data-illustrative>
+  <figcaption>A slow database query is what holds up the whole page</figcaption>
+  <svg class="vz-stage" viewBox="0 0 400 150" role="img" aria-label="Browser asks the server, which asks the database, which is slow">
+    <g id="st-g1">
+      <rect class="vz-box" x="10" y="30" width="90" height="56" rx="8"/>
+      <text class="vz-t" x="55" y="63" text-anchor="middle">Browser</text>
+    </g>
+    <g id="st-g2">
+      <path id="st-l1" class="vz-line" d="M100 58H155"/>
+      <rect class="vz-box" x="155" y="30" width="90" height="56" rx="8"/>
+      <text class="vz-t" x="200" y="63" text-anchor="middle">Server</text>
+    </g>
+    <g id="st-g3">
+      <path id="st-l2" class="vz-line" d="M245 58H300"/>
+      <rect class="vz-box" x="300" y="30" width="90" height="56" rx="8"/>
+      <text class="vz-t" x="345" y="63" text-anchor="middle">Database</text>
+      <text class="vz-t-muted" x="345" y="112" text-anchor="middle">query takes 3 s</text>
+    </g>
+  </svg>
+  <ol class="vz-steps">
+    <li>The browser asks for the page.</li>
+    <li>The server needs data, so it calls the database.</li>
+    <li>One slow query makes the server wait, and the page with it.</li>
+  </ol>
+  <p class="vz-source">Illustrative flow.</p>
+  <script type="application/json" class="vz-scene">
+  {"duration": 4, "steps": [0, 2, 4],
+   "tracks": [
+     {"sel": "#st-g2", "attr": "opacity", "keys": [[0, 0], [1, 0], [2, 1]]},
+     {"sel": "#st-g3", "attr": "opacity", "keys": [[2, 0], [3, 0], [4, 1]]}
+   ],
+   "draw": [{"sel": "#st-l1", "t0": 1, "t1": 2}, {"sel": "#st-l2", "t0": 3, "t1": 4}]}
+  </script>
+</figure>
+
+<figure class="vz-figure" id="gallery-layers" data-vz="layers" data-illustrative>
+  <figcaption>Plan A runs over budget from the third quarter on</figcaption>
+  <svg class="vz-stage" viewBox="0 0 400 210" role="img" aria-label="Bar chart of quarterly cost for two plans against a budget line">
+    <line class="vz-axis" x1="20" y1="180" x2="390" y2="180"/>
+    <text class="vz-t-muted" x="80" y="202" text-anchor="middle">Q1</text>
+    <text class="vz-t-muted" x="160" y="202" text-anchor="middle">Q2</text>
+    <text class="vz-t-muted" x="240" y="202" text-anchor="middle">Q3</text>
+    <text class="vz-t-muted" x="320" y="202" text-anchor="middle">Q4</text>
+    <g data-layer="plan-a" data-label="Plan A">
+      <rect class="vz-fill-1" x="52" y="105" width="26" height="75"/>
+      <rect class="vz-fill-1" x="132" y="93" width="26" height="87"/>
+      <rect class="vz-fill-1" x="212" y="74" width="26" height="106"/>
+      <rect class="vz-fill-1" x="292" y="61" width="26" height="119"/>
+      <rect class="vz-fill-1" x="296" y="6" width="12" height="12"/>
+      <text class="vz-t-muted" x="314" y="17">Plan A</text>
+    </g>
+    <g data-layer="plan-b" data-label="Plan B">
+      <rect class="vz-fill-2" x="82" y="130" width="26" height="50"/>
+      <rect class="vz-fill-2" x="162" y="124" width="26" height="56"/>
+      <rect class="vz-fill-2" x="242" y="118" width="26" height="62"/>
+      <rect class="vz-fill-2" x="322" y="111" width="26" height="69"/>
+      <rect class="vz-fill-2" x="296" y="26" width="12" height="12"/>
+      <text class="vz-t-muted" x="314" y="37">Plan B</text>
+    </g>
+    <g data-layer="budget" data-label="Budget">
+      <line class="vz-line" x1="20" y1="86" x2="390" y2="86" stroke-dasharray="6 4"/>
+      <text class="vz-t-muted" x="22" y="78">Budget</text>
+    </g>
+  </svg>
+  <p class="vz-source">Illustrative quarterly cost.</p>
+</figure>
+
+<figure class="vz-figure" id="gallery-lab" data-vz="lab" data-illustrative>
+  <figcaption>Every extra $100 a month adds $6,000 over five years</figcaption>
+  <svg class="vz-stage" viewBox="0 0 400 172" role="img" aria-label="A bar that grows with the monthly deposit">
+    <line class="vz-axis" x1="120" y1="150" x2="280" y2="150"/>
+    <rect id="lb-bar" class="vz-fill-3" x="160" y="40" width="80" height="110"/>
+    <text id="lb-val" class="vz-t" x="200" y="32" text-anchor="middle">$30,000</text>
+    <text class="vz-t-muted" x="200" y="168" text-anchor="middle">Saved</text>
+  </svg>
+  <p class="vz-source">Illustrative, no interest.</p>
+  <script type="application/json" class="vz-scene">
+  {"duration": 1,
+   "tracks": [
+     {"sel": "#lb-bar", "attr": "height", "keys": [[0, 4], [1, 110]], "ease": "lin"},
+     {"sel": "#lb-bar", "attr": "y", "keys": [[0, 146], [1, 40]], "ease": "lin"},
+     {"sel": "#lb-val", "attr": "y", "keys": [[0, 138], [1, 32]], "ease": "lin"}
+   ],
+   "lab": {"label": "Monthly deposit", "min": 0, "max": 500, "step": 10, "value": 200, "unit": "$/month",
+           "expr": "x * 12 * 5", "formula": "saved = deposit x 12 months x 5 years",
+           "readout": "Saved after 5 years", "outPrefix": "$", "bind": "#lb-val"}}
+  </script>
+</figure>
+
+<figure class="vz-figure" id="gallery-reveal" data-vz="reveal" data-illustrative>
+  <figcaption>Hosting is over half the cost, and compute is most of hosting</figcaption>
+  <svg class="vz-stage" viewBox="0 0 400 180" role="img" aria-label="Total cost split into hosting and people, with hosting split into compute and storage">
+    <g id="rv-g1">
+      <rect class="vz-box" x="10" y="6" width="380" height="36" rx="4"/>
+      <text class="vz-t" x="200" y="30" text-anchor="middle">Total cost 100%</text>
+    </g>
+    <g id="rv-g2">
+      <rect class="vz-fill-1 vz-tint" x="10" y="50" width="209" height="52"/>
+      <rect class="vz-fill-2 vz-tint" x="219" y="50" width="171" height="52"/>
+      <text class="vz-t" x="114" y="72" text-anchor="middle">Hosting</text>
+      <text class="vz-t" x="114" y="92" text-anchor="middle">55%</text>
+      <text class="vz-t" x="304" y="72" text-anchor="middle">People</text>
+      <text class="vz-t" x="304" y="92" text-anchor="middle">45%</text>
+    </g>
+    <g id="rv-g3">
+      <rect class="vz-fill-1 vz-tint" x="10" y="110" width="133" height="52"/>
+      <rect class="vz-fill-5 vz-tint" x="143" y="110" width="76" height="52"/>
+      <text class="vz-t" x="76" y="132" text-anchor="middle">Compute</text>
+      <text class="vz-t" x="76" y="152" text-anchor="middle">35%</text>
+      <text class="vz-t" x="181" y="132" text-anchor="middle">Storage</text>
+      <text class="vz-t" x="181" y="152" text-anchor="middle">20%</text>
+    </g>
+  </svg>
+  <div class="vz-levels">
+    <section class="vz-level" data-target="#rv-g1" data-open>
+      <h4>Total cost</h4>
+      <div class="vz-body"><p>Everything the product costs to run in a month.</p></div>
+    </section>
+    <section class="vz-level" data-target="#rv-g2">
+      <h4>Where it goes</h4>
+      <div class="vz-body"><p>Hosting takes 55%, people 45%.</p>
+        <button type="button" class="vz-chip" data-source="gallery-src-a">Cost review</button></div>
+    </section>
+    <section class="vz-level" data-target="#rv-g3">
+      <h4>Inside hosting</h4>
+      <div class="vz-body"><p>Compute is 35 points of the 55; storage is 20.</p>
+        <button type="button" class="vz-chip" data-source="gallery-src-b">Cloud invoice</button></div>
+    </section>
+  </div>
+  <aside class="vz-sources">
+    <div id="gallery-src-a"><h5>Cost review</h5><p>Stand-in source for illustration only.</p></div>
+    <div id="gallery-src-b"><h5>Cloud invoice</h5><p>Stand-in source for illustration only.</p></div>
+  </aside>
+  <p class="vz-source">Illustrative split.</p>
+</figure>
+</main>
+<script src="kit/visual.js"></script>
+</body>
+</html>
