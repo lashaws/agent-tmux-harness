@@ -30,7 +30,9 @@ pressure:
 - **Leave nothing running.** Before you report, stop every background task (TaskStop) and every
   server or process you started with `&` or `nohup` (kill its pid). Never wait on a process with
   a `while pgrep -f "<pattern>"` loop: the loop's own shell matches the pattern, so it never
-  ends (2026-11-24: three such watchers outlived their agent by five hours).
+  ends (2026-11-24: three such watchers outlived their agent by five hours). Close every browser
+  you launched (headless Chrome included: `browser.close()`, or kill its pid) before you report;
+  launch it as a child of your script rather than with `&`/`nohup` so it dies with the script.
 
 ## What you must return
 

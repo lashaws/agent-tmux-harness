@@ -48,4 +48,6 @@ proves almost nothing. Establish both directions, on a scratch copy (a `git work
   because a document says so. If you could not run the check, say that instead.
 - Stop every background task you started before you report, and kill any server or process you
   started with `&` or `nohup`. Never wait on a process with a `while pgrep -f "<pattern>"` loop:
-  the loop's own shell matches the pattern, so it never ends.
+  the loop's own shell matches the pattern, so it never ends. Close every browser you launched
+  (headless Chrome included: `browser.close()`, or kill its pid) before you report; launch it as a
+  child of your script rather than with `&`/`nohup` so it dies with the script.
