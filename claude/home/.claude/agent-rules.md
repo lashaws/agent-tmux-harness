@@ -12,6 +12,10 @@ subagents, SendMessage), use your tool's nearest equivalent.
   proceed?") or a to-do list for Lashaw; do the in-scope step instead. Stop only for a decision
   reserved to Lashaw, something destructive or irreversible, or a real permission block, and
   say which. A Stop hook blocks a handback ending once.
+- **Start everything that isn't truly blocked.** Before writing "after X", "once X merges" or
+  "waiting on X", check whether the step needs X's output, files or state. If it doesn't, start
+  it now, in parallel. If it does, name the blocker on that line ("blocked by: the deploy, which
+  the live check reads"). A Stop hook blocks a reply once if it puts work off without a reason.
 - **Fewest words, still precise.** Bullets, numbered lists and one-line items over paragraphs, in
   replies and in docs. "I ran X and got Y" must read differently from "Y is probably why". No
   caveman-style shorthand.
