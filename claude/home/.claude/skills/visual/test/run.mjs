@@ -20,11 +20,30 @@ const run = (...args) => spawnSync('node', [CLI, ...args], { encoding: 'utf8' })
 // One broken fixture per check rule.
 const rules = [
   ['console-error'], ['overflow-390'], ['svg-text-390'], ['control-name'], ['figure-caption'], ['illustrative-badge'],
-  ['empty-stage'], ['reduced-motion'], ['raw-color'], ['share-network', true], ['share-url', true],
+  ['empty-stage'], ['reduced-motion'], ['raw-color'], ['stage-width'], ['form'], ['print-fit'], ['svg-table'], ['share-network', true], ['share-url', true],
 ];
 for (const [rule, share] of rules) {
   const r = run('check', join(FIX, `${rule}.html`), ...(share ? ['--share'] : []));
   t(`fixture ${rule} fails [${rule}]`, r.status === 1 && r.stdout.includes(`FAIL [${rule}]`), r.stdout + r.stderr);
+}
+{
+  const FORMS = ['table', 'bar', 'stacked', 'line', 'dumbbell', 'diagram', 'stat', 'player', 'stepper', 'layers', 'lab', 'reveal'];
+  const tmp = mkdtempSync(join(tmpdir(), 'visual-new-'));
+  try {
+    for (const f of [...FORMS, 'table,bar,diagram']) {
+      const name = f.replace(/,/g, '-');
+      const n = run('new', name, '--form', f, '--dir', tmp);
+      const page = join(tmp, `${name}.html`);
+      const c = n.status === 0 ? run('check', page) : n;
+      t(`new --form ${f} passes check`, n.status === 0 && c.status === 0, n.stderr + c.stdout + c.stderr);
+    }
+    const bad = run('new', 'x', '--form', 'pie', '--dir', tmp);
+    t('new --form pie lists forms', bad.status === 2 && FORMS.every((f) => bad.stderr.includes(f)), bad.stderr);
+    const alias = run('new', 'alias', '--pattern', 'lab', '--dir', tmp);
+    t('new --pattern lab still works', alias.status === 0, alias.stderr);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 }
 {
   const r = run('check', join(FIX, 'ok.html'));
@@ -48,6 +67,15 @@ try {
   const gif = join(out, 'gallery-fig1.gif'), mp4 = join(out, 'gallery-fig1.mp4');
   for (const f of [html, pdf, gif, mp4, join(out, 'gallery-fig1.png')]) t(`wrote ${f.replace(out + '/', '')}`, existsSync(f));
   if (existsSync(html)) t('built HTML has no http(s) URL', !/https?:\/\//.test(readFileSync(html, 'utf8')));
+  if (existsSync(html)) {
+    const l = run('look', html);
+    const files = l.stdout.trim().split('\n').filter(Boolean);
+    const names = files.map((f) => f.split('/').pop());
+    const ok = l.status === 0 && ['desktop-light.png', 'desktop-dark.png', 'phone.png'].every((n) => names.includes(n)) &&
+      names.some((n) => /^pdf-p\d+\.png$/.test(n)) && files.every((f) => existsSync(f) && statSync(f).size > 1000);
+    t('look writes 3 PNGs + pdf-p*.png', ok, l.stdout + l.stderr);
+    if (files[0]) rmSync(dirname(files[0]), { recursive: true, force: true });
+  }
   if (existsSync(pdf)) t('PDF header', readFileSync(pdf).subarray(0, 4).toString() === '%PDF');
   if (existsSync(gif)) t('GIF under 5MB', statSync(gif).size < 5 * 1024 * 1024, `${statSync(gif).size} bytes`);
   if (existsSync(mp4)) {

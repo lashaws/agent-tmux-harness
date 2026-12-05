@@ -2,14 +2,18 @@
   "cleanupPeriodDays": 3650,
   "env": {
     "CLAUDE_CODE_TMUX_TRUECOLOR": "1",
-    "CLAUDE_CODE_SUBAGENT_MODEL": "sonnet"
+    "CLAUDE_CODE_SUBAGENT_MODEL": "sonnet",
+    "DISABLE_ERROR_REPORTING": "1",
+    "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY": "1"
   },
   "permissions": {
     "allow": [
       "Bash(git branch -d *)",
-      "Bash(git -C * branch -d *)",
       "Bash(git push origin --delete *)",
-      "Bash(git -C * push origin --delete *)"
+      "Bash(__HOME__/life-wiki/__AGENT__/bin/deploy)",
+      "Bash(__HOME__/life-wiki/__AGENT__/bin/deploy *)",
+      "Bash(~/life-wiki/__AGENT__/bin/deploy)",
+      "Bash(~/life-wiki/__AGENT__/bin/deploy *)"
     ],
     "defaultMode": "auto"
   },
@@ -57,6 +61,15 @@
             "type": "command",
             "command": "$HOME/.claude/hooks/retry-guard.py",
             "timeout": 5
+          },
+          {
+            "type": "command",
+            "command": "$HOME/.claude/bin/cdp-tab-sweep --quiet >/dev/null 2>&1 &",
+            "timeout": 5
+          },
+          {
+            "type": "command",
+            "command": "$HOME/.claude/bin/orphan-reap --quiet >/dev/null 2>&1 &"
           }
         ]
       }
@@ -101,6 +114,16 @@
             "type": "command",
             "command": "$HOME/.claude/hooks/subagent-background-tasks.sh",
             "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "$HOME/.claude/bin/cdp-tab-sweep --quiet >/dev/null 2>&1 &",
+            "timeout": 5
+          },
+          {
+            "type": "command",
+            "command": "$HOME/.claude/hooks/write-watch.py",
+            "timeout": 10
           }
         ]
       },
@@ -123,6 +146,10 @@
             "type": "command",
             "command": "$HOME/.claude/bin/session-state threads",
             "timeout": 5
+          },
+          {
+            "type": "command",
+            "command": "$HOME/.claude/bin/orphan-reap --quiet >/dev/null 2>&1 &"
           }
         ]
       },
@@ -161,6 +188,16 @@
             "type": "command",
             "command": "$HOME/.claude/hooks/sleep-schedule-hook.sh",
             "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$HOME/.claude/hooks/write-watch.py",
+            "timeout": 10
           }
         ]
       }
@@ -205,6 +242,28 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$HOME/.claude/hooks/write-watch.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$HOME/.claude/hooks/write-watch.py",
+            "timeout": 10
+          }
+        ]
       }
     ]
   },
@@ -231,14 +290,17 @@
     },
     "claude-opus-5-5": {
       "effortLevel": "high"
+    },
+    "claude-fable-5-2": {
+      "effortLevel": "high"
     }
   },
+  "tui": "default",
   "skipWorkflowUsageWarning": true,
   "theme": "custom:lashaw",
   "agentPushNotifEnabled": true,
   "skipAutoPermissionPrompt": true,
   "feedbackSurveyState": {
     "lastShownTime": 1753967179724
-  },
-  "tui": "fullscreen"
+  }
 }

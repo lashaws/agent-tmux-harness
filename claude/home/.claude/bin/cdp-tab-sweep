@@ -1,0 +1,86 @@
+#!/usr/bin/env node
+// cdp-tab-sweep: close tabs agents left open in the DevTools-enabled Chromes on this Mac
+// (the shared walkthrough profiles, agent-browser, ad-hoc screenshot scripts). Node >= 22, no deps.
+//
+//   cdp-tab-sweep [--dry-run] [--max-age MIN] [--quiet]
+//
+// A tab is stale when no CDP client is attached to it and its URL has not changed across sweeps
+// for --max-age minutes (default 120). Age comes from a state file, not from the page, because
+// attaching to a frozen background tab reloads it. Runs from the Stop and SubagentStop hooks, so a
+// tab is closed at the first sweep after it has sat idle that long. Spared: any tab with a client
+// attached (a driver or script is using it), __AGENT_NAME__ /decide/ pages for 24 h (they wait on
+// Lashaw), and the last tab of each browser. Never touches a Chrome without a debugging port.
+import { execFileSync } from 'node:child_process';
+import { readFileSync, writeFileSync, renameSync, mkdirSync, appendFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
+const argv = process.argv.slice(2);
+const dry = argv.includes('--dry-run');
+const quiet = argv.includes('--quiet');
+const maxAgeArg = argv.indexOf('--max-age');
+const maxAgeMs = (maxAgeArg >= 0 ? Number(argv[maxAgeArg + 1]) : 120) * 60_000;
+const decideMs = 24 * 60 * 60_000;
+const log = (...a) => { if (!quiet) console.log(...a); };
+// Errors are never only printed: the hooks run this backgrounded with output discarded, so
+// every failure also goes to ~/.claude/logs/cdp-tab-sweep.log (the fail-loud rule for hooks).
+const logDir = join(homedir(), '.claude', 'logs');
+const fail = (msg) => {
+  console.error(msg);
+  try { mkdirSync(logDir, { recursive: true }); appendFileSync(join(logDir, 'cdp-tab-sweep.log'), `${new Date().toISOString()} ${msg}\n`); } catch { /* stderr already has it */ }
+};
+process.on('uncaughtException', (e) => { fail(`crash: ${e.stack || e.message}`); process.exit(1); });
+
+const stateDir = join(process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state'));
+const stateFile = join(stateDir, 'cdp-tab-sweep.json');
+let state = {};
+try { state = JSON.parse(readFileSync(stateFile, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') fail(`state file unreadable, starting fresh: ${e.message}`); /* ENOENT: first run */ }
+const now = Date.now();
+
+// Main Chrome processes (not renderers/helpers) listening for DevTools.
+const ports = new Set();
+for (const line of execFileSync('ps', ['-axo', 'command'], { encoding: 'utf8' }).split('\n')) {
+  if (!/chrom/i.test(line) || line.includes('--type=')) continue;
+  const m = line.match(/--remote-debugging-port=(\d+)/);
+  if (m && m[1] !== '0') ports.add(m[1]);
+}
+
+const withTimeout = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), ms))]);
+
+async function sweep(port) {
+  const info = await withTimeout(fetch(`http://127.0.0.1:${port}/json/version`).then((r) => r.json()), 1500);
+  const ws = new WebSocket(info.webSocketDebuggerUrl);
+  await withTimeout(new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; }), 1500);
+  let id = 0; const pending = new Map();
+  ws.onmessage = (e) => { const m = JSON.parse(e.data); pending.get(m.id)?.(m); pending.delete(m.id); };
+  const send = (method, params = {}) => withTimeout(new Promise((r) => { const i = ++id; pending.set(i, r); ws.send(JSON.stringify({ id: i, method, params })); }), 3000);
+  try {
+    const { result } = await send('Target.getTargets');
+    const pages = result.targetInfos.filter((t) => t.type === 'page');
+    let left = pages.length;
+    for (const t of pages) {
+      const key = `${port}:${t.targetId}`;
+      const prev = state[key];
+      const since = t.attached || !prev || prev.url !== t.url ? now : prev.since;
+      state[key] = { url: t.url, since, seen: now };
+      const limit = t.url.includes('/decide/') ? decideMs : maxAgeMs;
+      if (t.attached || now - since < limit || left <= 1) continue;
+      log(`${dry ? 'would close' : 'close'} :${port} idle ${Math.round((now - since) / 60_000)}m ${t.url.slice(0, 100)}`);
+      if (!dry) { await send('Target.closeTarget', { targetId: t.targetId }); delete state[key]; }
+      left--;
+    }
+  } finally { ws.close(); }
+}
+
+for (const port of ports) {
+  try { await sweep(port); } catch (e) { fail(`skip :${port} (${e.message})`); }
+}
+// Forget tabs not seen for a day (closed by hand, browser quit).
+for (const [k, v] of Object.entries(state)) if (now - v.seen > decideMs) delete state[k];
+if (!dry) {
+  mkdirSync(stateDir, { recursive: true });
+  const tmp = `${stateFile}.${process.pid}`;
+  writeFileSync(tmp, JSON.stringify(state));
+  renameSync(tmp, stateFile);
+}
+process.exit(0);

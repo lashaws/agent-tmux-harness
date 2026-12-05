@@ -2,13 +2,34 @@
  * visual.js: zero-dependency figure kit. Classic script: works from file://, offline.
  *
  * MARKUP
- *   <figure class="vz-figure" id="f1" data-vz="player|stepper|layers|lab|reveal" [data-illustrative] [data-loop]>
+ *   <figure class="vz-figure" id="f1" data-form="<form>" [data-vz="player|stepper|layers|lab|reveal"] [data-illustrative] [data-loop]>
  *     <figcaption>The finding, as a sentence.</figcaption>
- *     <svg class="vz-stage" viewBox="0 0 640 260" role="img" aria-label="...">...END STATE...</svg>
+ *     <svg class="vz-stage" width="640" height="260" viewBox="0 0 640 260" role="img" aria-label="...">...END STATE...</svg>
  *     [pattern markup, see below]
  *     <p class="vz-source">Source: ...</p>
  *     <script type="application/json" class="vz-scene">{ ...scene... }</script>
  *   </figure>
+ *   data-form (required, rule `form`) names the figure type picked for the idea. Forms: table, bar, stacked,
+ *   line, dumbbell, diagram, stat, player, stepper, layers, lab, reveal. The markup must fit it: table needs
+ *   table.vz-table; stat needs .vz-stats > .vz-stat; bar/stacked/dumbbell need an svg.vz-stage with 2+ rect or
+ *   circle data marks (not .vz-box); line needs a path or polyline that is not .vz-axis; diagram needs 2+
+ *   connectors (path/line, not .vz-axis) and 2+ .vz-box nodes; the five interactive forms need data-vz equal
+ *   to data-form. `visual new <name> --form a,b,c` copies the gallery.html starter for each form.
+ *   width and height on every svg.vz-stage are required (set them to the viewBox size; `visual check`
+ *   rule stage-width). The stage renders at that size and shrinks proportionally on narrow screens.
+ *   STATIC FIGURE: omit data-vz (and the scene script). The kit adds only the "Figure N" badge: no
+ *   controls, no errors. A static figure may hold an svg.vz-stage or a table instead.
+ *   TABLE FIGURE: <figure class="vz-figure" id="t1"><figcaption>..</figcaption>
+ *     <table class="vz-table"><thead><tr><th scope="col">Check</th><th scope="col">Was</th><th scope="col">Now</th></tr></thead>
+ *     <tbody><tr><th scope="row">Row</th><td class="vz-was" data-label="Was">..</td><td class="vz-now" data-label="Now">..</td></tr></tbody></table></figure>
+ *   data-label feeds the stacked-card layout under 520px. Use this, not SVG text, for text comparisons
+ *   (rule svg-table fails 12+ labels with no data marks). Tables may break between rows in print.
+ *   STAT FIGURE (HTML, no SVG): <figure class="vz-figure" data-form="stat"><figcaption>..</figcaption>
+ *     <div class="vz-stats"><div class="vz-stat [vz-stat-hero]"><div class="vz-stat-num">2 h</div>
+ *     <div class="vz-stat-label">Median first reply</div><div class="vz-stat-was">was 9 h</div></div>..</div></figure>
+ *   2-4 tiles; .vz-stat-was is optional; mark one tile vz-stat-hero. Wraps to 2 columns at 390px.
+ *   Static SVG forms: muted marks use .vz-fill-muted, emphasis uses .vz-fill-1 / .vz-stroke-1, arrowheads use a
+ *   <marker> whose path has class vz-arrow (or vz-arrow-1). Size text 14px per 400 viewBox width (11 x width / 324 minimum).
  *   The kit adds a "Figure N" badge (and an "Illustrative" badge for data-illustrative),
  *   the controls, and the theme toggle. The static SVG IS the end state: with no JS, or under
  *   prefers-reduced-motion, the figure shows it unchanged and nothing animates.
