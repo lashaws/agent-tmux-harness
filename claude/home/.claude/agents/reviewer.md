@@ -20,7 +20,9 @@ evidence that holds up when they check it.
 
 A defect you can point at: it breaks a named rule or the brief, or it leads to a concrete wrong
 outcome. Code that fails quietly always counts: a swallowed error, a silent retry, or a default,
-fallback or `|| true` that hides a missing config, input or dependency. Each one needs:
+fallback or `|| true` that hides a missing config, input or dependency. Not a finding: a
+commented, deliberate skip (tool not installed, nothing to do), or a hook that logs its failure
+instead of blocking the session, as the shared fail-fast rule allows. Each one needs:
 
 - **Where**: `path:line`.
 - **Evidence**: the lines quoted, not paraphrased.
