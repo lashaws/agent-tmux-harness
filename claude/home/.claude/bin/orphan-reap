@@ -25,7 +25,7 @@ double-clicked .html files and Dock clicks to it, so nothing appeared on screen.
   - it is mine and its parent is launchd (PPID 1);
   - its command line is a main Chromium-family browser binary (Google Chrome, Chrome for Testing,
     Canary, Chromium, or chrome-headless-shell) with no --type= (helpers and renderers);
-  - it contains --headless, so headed browsers (Lashaw's own, agent-browser, walkthrough) never match;
+  - it contains --headless, so headed browsers (Lashaw's own, agent-browser) never match;
   - it has run --chrome-min-age minutes (default 30);
   - no CDP client is connected: the debug port comes from --remote-debugging-port=N, or from the
     first line of <--user-data-dir>/DevToolsActivePort when N is 0 or absent. A port with any

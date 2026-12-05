@@ -11,7 +11,9 @@ import path from 'node:path';
 
 const PORT = process.env.AGENT_BROWSER_PORT || '9222';
 const BASE = `http://127.0.0.1:${PORT}`;
-const STATE = path.join(os.homedir(), 'Library/Application Support/agent-browser/current-tab');
+const DRIVER = `http://127.0.0.1:${process.env.AGENT_BROWSER_DRIVER_PORT || 9400}`;
+const STATE = path.join(os.homedir(), 'Library/Application Support/agent-browser',
+  PORT === '9222' ? 'current-tab' : `current-tab-${PORT}`);
 const die = (msg, code = 1) => { console.error(msg); process.exit(code); };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -30,13 +32,16 @@ async function pages() {
   try { r = await fetch(`${BASE}/json/list`); } catch { die('agent browser is not running: ~/.claude/bin/agent-browser start', 2); }
   return (await r.json()).filter(t => t.type === 'page');
 }
+const PKFILE = path.join(os.homedir(), 'Library/Application Support/agent-browser', `passkeys-${PORT}`);
+const readPk = () => { try { return fs.readFileSync(PKFILE, 'utf8').split('\n').filter(Boolean); } catch { return []; } };
+const writePk = ids => { try { ids.length ? fs.writeFileSync(PKFILE, ids.join('\n') + '\n') : fs.rmSync(PKFILE, { force: true }); } catch { /* best effort */ } };
 const readState = () => { try { return fs.readFileSync(STATE, 'utf8').trim(); } catch { return ''; } };
 const writeState = id => { try { fs.writeFileSync(STATE, id); } catch { /* best effort */ } };
 async function pickTab(sel = tabSel) {
   const ps = await pages();
   if (!ps.length) die('no open tabs');
   if (sel !== undefined) {
-    const t = /^\d+$/.test(sel) ? ps[+sel] : ps.find(p => new RegExp(sel, 'i').test(`${p.url} ${p.title}`));
+    const t = ps.find(p => p.id === sel) || (/^\d+$/.test(sel) ? ps[+sel] : ps.find(p => new RegExp(sel, 'i').test(`${p.url} ${p.title}`)));
     if (!t) die(`no tab matches ${sel}`);
     writeState(t.id);
     return t;
@@ -46,6 +51,34 @@ async function pickTab(sel = tabSel) {
 
 // ---- CDP session
 async function connect(tab) {
+  // A tab with a virtual authenticator is driven through the driver's own session: Chrome drops
+  // the authenticator when any other client of the tab disconnects. Direct only when the driver
+  // is genuinely absent AND no passkey is recorded for this tab; anything else fails loudly.
+  const recorded = readPk().includes(tab.id);
+  let st = null;
+  try {
+    const r = await fetch(`${DRIVER}/passkey`, { method: 'POST', body: JSON.stringify({ tab: tab.id, action: 'status' }),
+      signal: AbortSignal.timeout(3000) });
+    st = await r.json().catch(() => null);
+    if (!r.ok || typeof st?.on !== 'boolean') die(`the driver at ${DRIVER} gave an unusable reply (HTTP ${r.status}); not connecting directly, that would destroy passkeys`, 5);
+  } catch (e) {
+    if (e.name === 'TimeoutError') die(`the driver at ${DRIVER} did not answer within 3 s; not connecting directly, that would destroy passkeys`, 5);
+    if (e.cause?.code !== 'ECONNREFUSED') die(`could not probe the driver at ${DRIVER}: ${e.message}`, 5);
+    if (recorded) die(`the driver is not running; the virtual authenticator and its credentials for tab ${tab.id} are gone. Run: agent-browser passkey on`, 5);
+  }
+  if (!st?.on && recorded) {
+    console.error(`warning: the driver restarted; the virtual authenticator for tab ${tab.id} is gone. Run: agent-browser passkey on`);
+    writePk(readPk().filter(t => t !== tab.id));
+  }
+  if (st?.on) {
+    const send = async (method, params = {}) => {
+      const r = await fetch(`${DRIVER}/cdp`, { method: 'POST', body: JSON.stringify({ tab: tab.id, method, params }) });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error);
+      return j;
+    };
+    return { send, close: () => {} };
+  }
   const ws = new WebSocket(tab.webSocketDebuggerUrl);
   await new Promise((res, rej) => { ws.onopen = res; ws.onerror = () => rej(new Error('could not attach to the tab')); });
   let n = 0;
@@ -188,7 +221,7 @@ async function settle(s) { await sleep(400); await waitLoad(s, 15000); }
 // ---- commands
 const USAGE = `agent-browser page commands (add --tab <index|url-or-title regex> to pick a tab):
   tabs                      list tabs (* = current)
-  use <sel>                 make a tab current
+  use <sel>                 make a tab current (index, tab id, or url/title regex)
   new [url]                 open a new tab and make it current
   close                     close the current tab
   goto <url>                navigate and wait for load
@@ -200,7 +233,19 @@ const USAGE = `agent-browser page commands (add --tab <index|url-or-title regex>
   scroll <down|up>
   wait-text <text> [secs]   wait until the page shows text (default 60 s)
   screenshot [path]         PNG of the viewport; prints the path
-  eval <js>                 run JavaScript in the page; prints the JSON result`;
+  eval <js>                 run JavaScript in the page; prints the JSON result
+  context <name> [url]      open a tab in an in-memory browser context (a second, signed-out user);
+                            prints the tab id; target it with: use <id>
+  passkey on|off|list       virtual authenticator on the current tab (via the driver)`;
+
+async function driver(route, body) {
+  let r;
+  try { r = await fetch(`${DRIVER}${route}`, { method: 'POST', body: JSON.stringify(body) }); }
+  catch { die('the driver is not running; use ~/.claude/bin/agent-browser, which starts it', 2); }
+  const j = await r.json();
+  if (!r.ok) die(`driver: ${j.error}`);
+  return j;
+}
 
 async function main() {
   if (!cmd || cmd === 'help') { console.log(USAGE); return; }
@@ -218,6 +263,31 @@ async function main() {
     return;
   }
   if (cmd === 'close') { const t = await pickTab(); await fetch(`${BASE}/json/close/${t.id}`); console.log(`closed: ${t.url}`); return; }
+
+  if (cmd === 'context') {
+    const name = rest[0] ?? die('usage: context <name> [url]');
+    const { tab } = await driver('/open', { context: name, url: rest[1] });
+    console.log(tab);
+    return;
+  }
+  if (cmd === 'passkey') {
+    const action = rest[0];
+    if (!['on', 'off', 'list'].includes(action)) die('usage: passkey on|off|list');
+    if (action === 'list') {
+      const held = await driver('/passkey', { action });
+      console.log(JSON.stringify(held));
+      const lost = readPk().filter(t => !held.some(h => h.tab === t && typeof h.credentials === 'number'));
+      writePk(readPk().filter(t => !lost.includes(t)));
+      for (const t of lost) console.error(`lost: the driver restarted; the virtual authenticator and its credentials for tab ${t} are gone. Run: agent-browser passkey on`);
+      if (lost.length || held.some(h => h.lost)) process.exit(1);
+      return;
+    }
+    const tab = (await pickTab()).id;
+    const r = await driver('/passkey', { tab, action });
+    writePk(action === 'on' ? [...new Set([...readPk(), tab])] : readPk().filter(t => t !== tab));
+    console.log(JSON.stringify(r));
+    return;
+  }
 
   const s = await connect(await pickTab());
   try {

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Long-lived Chrome DevTools driver. Node >= 22, no dependencies.
-// node cdp-driver.mjs --chrome-port 9333 --port 9400 --profile <dir> [--headless] [url]
+// node agent-browser-driver.mjs --chrome-port 9222 --port 9400 --profile <dir> [--headless] [url]
+// Started on demand by ~/.claude/bin/agent-browser (context, passkey); it attaches to that Chrome.
 // Attaches to Chrome on 127.0.0.1:<chrome-port> if one is listening, else launches it.
 // Serves a JSON HTTP API on 127.0.0.1:<port>. One browser socket, one CDP session per tab,
 // so virtual authenticators and other session state survive between curl calls.
@@ -17,7 +18,7 @@ const profile = opt('profile');
 const headless = argv.includes('--headless');
 const startUrl = argv.filter((a, i) => !a.startsWith('--') && !['--chrome-port', '--port', '--profile'].includes(argv[i - 1])).pop();
 if (!chromePort || !port || !profile) {
-  console.error('usage: cdp-driver.mjs --chrome-port N --port N --profile DIR [--headless] [url]');
+  console.error('usage: agent-browser-driver.mjs --chrome-port N --port N --profile DIR [--headless] [url]');
   process.exit(2);
 }
 const HOST = '127.0.0.1';
@@ -48,6 +49,7 @@ const sessions = new Map();   // targetId -> sessionId
 const logs = new Map();       // targetId -> [{kind, ...}]
 const bySession = new Map();  // sessionId -> targetId
 const contexts = new Map();   // name -> browserContextId
+const authenticators = new Map(); // tab -> virtual authenticator id
 const opened = new Set();     // tabs this driver opened; closed on exit when the Chrome is shared
 
 ws.onmessage = (m) => {
@@ -146,6 +148,50 @@ const routes = {
   // Network >= 400, Runtime.exceptionThrown, console.error since last read (clear defaults true).
   'POST /log': async ({ tab, clear = true }) => { const l = logs.get(tab) || []; const out = [...l]; if (clear) l.length = 0; return out; },
   'POST /close': async ({ tab }) => { await send('Target.closeTarget', { targetId: tab }); opened.delete(tab); return { ok: true }; },
+  // Virtual authenticator (passkeys) on one tab; it lives in this driver's CDP session.
+  'POST /passkey': async ({ tab, action }) => {
+    // Chrome disables a tab's WebAuthn environment when ANY other CDP client of that tab
+    // disconnects, so page commands for a tab with a passkey must go through this session
+    // (POST /cdp). A lost environment is cleared and reported, never reused.
+    const alive = async (t) => {
+      try { await cdp(t, 'WebAuthn.getCredentials', { authenticatorId: authenticators.get(t) }); return true; }
+      catch { authenticators.delete(t); return false; }
+    };
+    if (action === 'status') return { on: authenticators.has(tab) };
+    if (action === 'on') {
+      let recovered = false;
+      if (authenticators.has(tab)) {
+        if (await alive(tab)) return { authenticator: authenticators.get(tab), already: true };
+        recovered = true;
+      }
+      await cdp(tab, 'WebAuthn.enable', {});
+      const { authenticatorId } = await cdp(tab, 'WebAuthn.addVirtualAuthenticator', { options: {
+        protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true,
+        isUserVerified: true, automaticPresenceSimulation: true } });
+      authenticators.set(tab, authenticatorId);
+      return { authenticator: authenticatorId, ...(recovered ? { warning: 'the previous authenticator was lost (its credentials are gone); added a new one' } : {}) };
+    }
+    if (action === 'off') {
+      const id = authenticators.get(tab);
+      if (!id) return { removed: false };
+      if (!(await alive(tab))) return { removed: false, warning: 'the authenticator was already lost; cleared' };
+      await cdp(tab, 'WebAuthn.removeVirtualAuthenticator', { authenticatorId: id });
+      await cdp(tab, 'WebAuthn.disable', {});
+      authenticators.delete(tab);
+      return { removed: true };
+    }
+    if (action === 'list') {
+      const out = [];
+      for (const t of [...authenticators.keys()]) {
+        const id = authenticators.get(t);
+        if (!(await alive(t))) { out.push({ tab: t, authenticator: id, lost: 'WebAuthn environment lost; entry cleared, run passkey on again' }); continue; }
+        const { credentials } = await cdp(t, 'WebAuthn.getCredentials', { authenticatorId: id });
+        out.push({ tab: t, authenticator: id, credentials: credentials.length });
+      }
+      return out;
+    }
+    throw new Error('action must be on, off or list');
+  },
   'POST /quit': async () => { setTimeout(shutdown, 50); return { ok: true }; },
 };
 
@@ -170,5 +216,5 @@ createServer(async (req, res) => {
   if (!route) return reply(404, { error: 'unknown route', routes: Object.keys(routes) });
   try { reply(200, await route(chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {})); }
   catch (e) { reply(500, { error: String(e.message || e) }); }
-}).listen(port, HOST, () => console.log(`cdp-driver ready http://${HOST}:${port} chrome ${HOST}:${chromePort}`));
+}).listen(port, HOST, () => console.log(`agent-browser-driver ready http://${HOST}:${port} chrome ${HOST}:${chromePort}`));
 process.on('SIGTERM', shutdown); process.on('SIGINT', shutdown);

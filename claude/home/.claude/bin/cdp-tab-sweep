@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // cdp-tab-sweep: close tabs agents left open in the DevTools-enabled Chromes on this Mac
-// (the shared walkthrough profiles, agent-browser, ad-hoc screenshot scripts). Node >= 22, no deps.
+// (the agent-browser profiles and driver, ad-hoc screenshot scripts). Node >= 22, no deps.
 //
 //   cdp-tab-sweep [--dry-run] [--max-age MIN] [--quiet]
 //
