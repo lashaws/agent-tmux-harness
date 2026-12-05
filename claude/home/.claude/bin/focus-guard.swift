@@ -99,13 +99,59 @@ func agentReason(_ app: NSRunningApplication) -> String? {
 
 func since(_ t: CGEventType) -> Double { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: t) }
 
-// Lashaw chose this app: a click (window or Dock) or a cmd-tab (a modifier change was the last
-// key event) just before it came forward.
-func userChose() -> Bool {
+// The app whose window was under the pointer at each click, read the moment the click happens
+// (before any activation reorders windows). Mouse monitoring needs no macOS permission.
+var lastClick: (at: Date, ownerPid: pid_t, owner: String)? = nil
+func windowOwner(at pt: CGPoint) -> (pid_t, String)? {
+  guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+          as? [[String: Any]] else { return nil }
+  for w in list {  // front to back
+    guard let b = w[kCGWindowBounds as String] as? [String: CGFloat],
+          let r = CGRect(dictionaryRepresentation: b as CFDictionary), r.contains(pt),
+          (w[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+          let pid = w[kCGWindowOwnerPID as String] as? pid_t else { continue }
+    return (pid, w[kCGWindowOwnerName as String] as? String ?? "?")
+  }
+  return nil
+}
+let clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { _ in
+  guard let pt = CGEvent(source: nil)?.location, let (pid, owner) = windowOwner(at: pt) else { return }
+  lastClick = (Date(), pid, owner)
+}
+
+// cmd-tab: macOS holds back the key and modifier counters until after the switch, so
+// "time since the last key" reads stale. The live key state does not: sample 20 times a second
+// for Tab down while cmd is held (measured 2026-12-05). Typing never does that.
+var lastCmdTab = Date.distantPast
+let sampler = Timer(timeInterval: 0.05, repeats: true) { _ in
+  if CGEventSource.flagsState(.hidSystemState).contains(.maskCommand),
+     CGEventSource.keyState(.hidSystemState, key: 0x30) { lastCmdTab = Date() }  // 0x30 = Tab
+}
+sampler.tolerance = 0.01
+RunLoop.main.add(sampler, forMode: .common)
+
+// Input ages, sampled the moment an activation arrives (before any slow lookups).
+struct Input {
   let click = min(since(.leftMouseDown), since(.rightMouseDown), since(.otherMouseDown))
-  if click < 1.5 { return true }
-  let flags = since(.flagsChanged), key = since(.keyDown)
-  return flags < 0.6 && flags <= key
+  let cmdTab = Date().timeIntervalSince(lastCmdTab)
+  let clicked = lastClick
+  // A click picks app X only if it landed on X's window or on system UI (Dock, the cmd-tab
+  // switcher, Mission Control, a notification). A click inside the app Lashaw is working in
+  // (Messages, Sublime, their own Chrome...) never lets another app take over.
+  func clickPicks(_ pid: pid_t) -> Bool {
+    guard let c = clicked, Date().timeIntervalSince(c.at) < click + 0.5 else { return true }  // no monitor data: trust timing
+    if c.ownerPid == pid { return true }
+    return NSRunningApplication(processIdentifier: c.ownerPid)?.activationPolicy != .regular
+  }
+  // Lashaw chose this app: a click on it (window, Dock, switcher) or a cmd-tab just before it
+  // came forward.
+  func chose(_ pid: pid_t) -> Bool { (click < 2.0 && clickPicks(pid)) || cmdTab < 1.5 }
+  // Looser test for a second try at an app just pushed back.
+  func retried(_ pid: pid_t) -> Bool { (click < 4.0 && clickPicks(pid)) || cmdTab < 4.0 }
+  var text: String {
+    String(format: "click %.1fs ago", click) + (clicked.map { " on \($0.owner)" } ?? "")
+      + String(format: ", cmd-tab %.1fs ago", min(cmdTab, 999))
+  }
 }
 
 func paused() -> Bool {
@@ -115,38 +161,60 @@ func paused() -> Bool {
 }
 
 var lastUserApp: NSRunningApplication? = NSWorkspace.shared.frontmostApplication
+var lastBlock: (pid: pid_t, at: Date)? = nil      // the app pushed back most recently
+var lastChoice: (pid: pid_t, at: Date)? = nil     // the agent app Lashaw chose most recently
 
+// Hand focus back by process, not bundle id: the agent's Chrome and Lashaw's own Chrome share
+// com.google.Chrome, so `open -b` alone could pick the wrong one. activate(from:) is the
+// cooperative-activation call a background process may make on macOS 14 and later.
 func restore(_ target: NSRunningApplication, from thief: NSRunningApplication) {
-  target.activate(options: [])
+  if !target.activate(from: thief, options: []) { target.activate(options: []) }
   DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-    if NSWorkspace.shared.frontmostApplication?.processIdentifier == thief.processIdentifier,
-       let id = target.bundleIdentifier {
-      let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/open"); p.arguments = ["-b", id]
-      try? p.run()
+    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == thief.processIdentifier,
+          !target.isTerminated else { return }
+    guard let id = target.bundleIdentifier,
+          NSRunningApplication.runningApplications(withBundleIdentifier: id).count == 1 else {
+      log("could not return focus to \(target.localizedName ?? "?") (pid \(target.processIdentifier))"); return
     }
+    let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/open"); p.arguments = ["-b", id]
+    try? p.run()
   }
 }
+
+// A windowless background app is a candidate for App Nap, which can hold activation
+// notifications for seconds; by then Lashaw's own cmd-tab or click looks stale and gets
+// pushed back. This assertion keeps delivery immediate.
+let noNap = ProcessInfo.processInfo.beginActivity(
+  options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical], reason: "focus-guard watches app activations")
 
 let debug = ProcessInfo.processInfo.environment["FOCUS_GUARD_DEBUG"] != nil
 let nc = NSWorkspace.shared.notificationCenter
 nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { n in
+  let input = Input()
   guard let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-  let name = app.localizedName ?? "?"
-  if debug { log("activated \(name) pid \(app.processIdentifier)") }
+  let name = app.localizedName ?? "?", pid = app.processIdentifier
+  if debug { log("activated \(name) pid \(pid); \(input.text)") }
   var reason = agentReason(app)
   // An agent command just ran `open -a`/osascript: an already-running app it brings forward too.
   if reason == nil, stampAge() < 5, !isSystem(app) { reason = "activated by an agent command" }
   guard let reason else { lastUserApp = app; return }
-  if userChose() || paused() {
-    if debug { log("allowed \(name): userChose=\(userChose()) paused=\(paused()) click=\(since(.leftMouseDown)) flags=\(since(.flagsChanged)) key=\(since(.keyDown))") }
-    lastUserApp = app; return
+  // Allowed: Lashaw's click or cmd-tab; a second try at the app just pushed back; the agent
+  // app Lashaw chose seconds ago coming forward again (Chrome re-activates when a window opens).
+  let retry = lastBlock.map { $0.pid == pid && Date().timeIntervalSince($0.at) < 10 } ?? false
+  let recent = lastChoice.map { $0.pid == pid && Date().timeIntervalSince($0.at) < 3 } ?? false
+  let chose = input.chose(pid), retried = retry && input.retried(pid)
+  if chose || retried || recent || paused() {
+    log("allowed \(name) (pid \(pid), \(reason)): \(chose ? "chosen" : retried ? "second try" : recent ? "chosen just before" : "paused"); \(input.text)")
+    if chose || retried { lastChoice = (pid, Date()) }
+    lastBlock = nil; lastUserApp = app; return
   }
   // lastUserApp is whatever Lashaw was on: any app they chose, agent-launched or not.
   guard let back = lastUserApp, !back.isTerminated, back.processIdentifier != app.processIdentifier else {
     if debug { log("not restoring for \(name): back=\(lastUserApp?.localizedName ?? "nil")") }
     return
   }
-  log("blocked \(name) (pid \(app.processIdentifier), \(reason)); returned focus to \(back.localizedName ?? "?")")
+  log("blocked \(name) (pid \(pid), \(reason)); returned focus to \(back.localizedName ?? "?"); \(input.text)")
+  lastBlock = (pid, Date())
   restore(back, from: app)
 }
 nc.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { n in
