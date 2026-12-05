@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""orphan-reap: kill shell subshells that outlived the Claude Bash command that started them.
+"""orphan-reap: kill shell subshells and headless Chromes that outlived whatever started them.
 
-    orphan-reap [--dry-run] [--quiet] [--min-age MIN] [--min-cpu FRACTION]
+    orphan-reap [--dry-run] [--quiet] [--min-age MIN] [--min-cpu FRACTION] [--chrome-min-age MIN]
+
+Rule 1, spinning subshells.
 
 A Bash tool command runs as `/bin/zsh -c source …/shell-snapshots/… && eval '…' && pwd -P >|
 /tmp/claude-XXXX-cwd`. A `( … ) &` inside it forks a subshell that keeps that same command line.
@@ -17,7 +19,20 @@ A process is reaped only when all hold:
     (default 0.5) of that: the shell itself is spinning. A subshell that only waits on a child
     (e.g. `(cd app && npm run dev) &`) uses almost no CPU and is spared.
 
-Runs from the Stop and SessionStart hooks. Log: ~/.claude/logs/orphan-reap.log.
+Rule 2, abandoned headless browsers. 2026-12-02: a test script's `--headless=new
+--remote-debugging-port=0` Chrome outlived the script for 3 days; LaunchServices then routed
+double-clicked .html files and Dock clicks to it, so nothing appeared on screen. Reaped only when:
+  - it is mine and its parent is launchd (PPID 1);
+  - its command line is a main Chromium-family browser binary (Google Chrome, Chrome for Testing,
+    Canary, Chromium, or chrome-headless-shell) with no --type= (helpers and renderers);
+  - it contains --headless, so headed browsers (Lashaw's own, agent-browser, walkthrough) never match;
+  - it has run --chrome-min-age minutes (default 30);
+  - no CDP client is connected: the debug port comes from --remote-debugging-port=N, or from the
+    first line of <--user-data-dir>/DevToolsActivePort when N is 0 or absent. A port with any
+    ESTABLISHED connection (lsof) spares it; with no known port it counts as client-less (with
+    PPID 1 a pipe-mode browser has lost its pipe).
+
+Runs from the Stop, SessionStart and SubagentStop hooks. Log: ~/.claude/logs/orphan-reap.log.
 """
 import os
 import re
@@ -40,9 +55,14 @@ def opt(name, default):
 
 min_age_s = opt("--min-age", 10) * 60
 min_cpu = opt("--min-cpu", 0.5)
+chrome_min_age_s = opt("--chrome-min-age", 30) * 60
 
 WRAPPER = re.compile(r"^/bin/(zsh|bash) -c source \S*/\.claude/shell-snapshots/snapshot-")
 CWD_TRAILER = re.compile(r"pwd -P >\| /tmp/claude-[0-9a-f]+-cwd\s*$")
+CHROME_BIN = re.compile(
+    r"/(?:[^/]+/)*(?:Google Chrome|Google Chrome for Testing|Google Chrome Canary|Chromium)"
+    r"\.app/Contents/MacOS/|\S*/chrome-headless-shell(?: |$)"
+)
 
 
 def secs(t):
@@ -56,6 +76,34 @@ def secs(t):
         parts.insert(0, 0.0)
     h, m, s = parts
     return days * 86400 + h * 3600 + m * 60 + s
+
+
+def chrome_has_client(pid, cmd):
+    """True if a CDP client holds an ESTABLISHED connection to the browser's debug port."""
+    m = re.search(r"--remote-debugging-port=(\d+)", cmd)
+    port = int(m.group(1)) if m else 0
+    if not port:
+        m = re.search(r"--user-data-dir=(.*?)(?= --|$)", cmd)
+        if m:
+            # ps flattens argv: the dir may contain spaces and be followed by positional args
+            # (about:blank), so try the longest candidate first and drop trailing words.
+            words = m.group(1).split(" ")
+            for n in range(len(words), 0, -1):
+                try:
+                    with open(os.path.join(" ".join(words[:n]), "DevToolsActivePort")) as fh:
+                        port = int(fh.readline().strip())
+                    break
+                except FileNotFoundError:
+                    pass
+    if not port:
+        return False
+    r = subprocess.run(
+        ["lsof", "-nP", "-a", "-p", str(pid), f"-iTCP:{port}", "-sTCP:ESTABLISHED"],
+        capture_output=True, text=True,
+    )
+    if r.returncode not in (0, 1):  # lsof exits 1 when nothing matches
+        raise RuntimeError(f"lsof failed for pid {pid}: {r.stderr.strip()}")
+    return bool(r.stdout.strip())
 
 
 out = subprocess.run(
@@ -72,12 +120,17 @@ for line in out.splitlines():
     pid, ppid, uid, etime, cputime, cmd = int(f[0]), int(f[1]), int(f[2]), f[3], f[4], f[5]
     if uid != me or ppid != 1 or pid == os.getpid():
         continue
-    if not (WRAPPER.search(cmd) and CWD_TRAILER.search(cmd)):
-        continue
     age, cpu = secs(etime), secs(cputime)
-    if age < min_age_s or cpu < min_cpu * age:
-        continue
-    victims.append((pid, age, cpu, cmd))
+    if WRAPPER.search(cmd) and CWD_TRAILER.search(cmd):
+        if age < min_age_s or cpu < min_cpu * age:
+            continue
+        m = re.search(r"eval '(.*)' < /dev/null", cmd)
+        snippet = (m.group(1) if m else cmd)[:160]
+        victims.append((pid, f"pid={pid} age={age/60:.0f}m cpu={cpu/60:.0f}m :: {snippet}"))
+    elif CHROME_BIN.match(cmd) and "--type=" not in cmd and "--headless" in cmd:
+        if age < chrome_min_age_s or chrome_has_client(pid, cmd):
+            continue
+        victims.append((pid, f"headless-chrome pid={pid} age={age/60:.0f}m :: {cmd[:160]}"))
 
 if not victims:
     sys.exit(0)
@@ -86,10 +139,8 @@ log_path = os.path.expanduser("~/.claude/logs/orphan-reap.log")
 os.makedirs(os.path.dirname(log_path), exist_ok=True)
 stamp = datetime.now().astimezone().isoformat(timespec="seconds")
 with open(log_path, "a") as log:
-    for pid, age, cpu, cmd in victims:
-        m = re.search(r"eval '(.*)' < /dev/null", cmd)
-        snippet = (m.group(1) if m else cmd)[:160]
-        msg = f"{stamp} {'would kill' if dry else 'killed'} pid={pid} age={age/60:.0f}m cpu={cpu/60:.0f}m :: {snippet}"
+    for pid, desc in victims:
+        msg = f"{stamp} {'would kill' if dry else 'killed'} {desc}"
         if not dry:
             try:
                 os.kill(pid, signal.SIGTERM)
@@ -101,7 +152,7 @@ with open(log_path, "a") as log:
 
 if not dry:
     time.sleep(1)
-    for pid, *_ in victims:
+    for pid, _ in victims:
         try:
             os.kill(pid, signal.SIGKILL)
         except ProcessLookupError:

@@ -122,6 +122,10 @@
           },
           {
             "type": "command",
+            "command": "$HOME/.claude/bin/orphan-reap --quiet >/dev/null 2>&1 &"
+          },
+          {
+            "type": "command",
             "command": "$HOME/.claude/hooks/write-watch.py",
             "timeout": 10
           }
