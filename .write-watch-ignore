@@ -1,0 +1,2 @@
+# capture writes copies of live files here; the live files are watched at their source
+claude/home/**
