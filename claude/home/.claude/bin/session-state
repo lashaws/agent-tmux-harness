@@ -37,7 +37,7 @@ that merely quotes "running in background" counts for nothing). Background Bash 
   waiter   `your-turn wait ...`: waits on Lashaw through an item the Your-turn list already shows; counts nowhere
   human    `agent-browser wait ...` or a command with the comment `# waits on Lashaw` (any case): waits on
            Lashaw with no Your-turn item; each running one counts in 👤 "N waiting on you"
-  browser  `node .../cdp-driver.mjs ...`: an idle long-lived browser server; counts nowhere
+  browser  `node .../agent-browser-driver.mjs ...` (or the old cdp-driver.mjs): an idle long-lived browser server; counts nowhere
 Agents that are still running are followed into <transcript dir>/<session>/subagents/agent-<id>.jsonl
 (recursively, cached under "subs" in the state file): their agents, shells, monitors and human waits count too.
   start  Bash toolUseResult.backgroundTaskId, "Command running in background with ID: X" /
@@ -53,6 +53,7 @@ SESSION_STATE_CONFIGS (colon list) and SESSION_STATE_PROC_MATCH override the con
 process-name test for live sessions (tests). SESSION_STATE_DRY_RUN=1 makes `stop` print "NOTIFY <project>" instead of sending a notification.
 """
 
+import fnmatch
 import json
 import os
 import re
@@ -77,7 +78,7 @@ ENDED = {"completed", "failed", "killed", "stopped"}
 WAITER = re.compile(r"\byour-turn\s+wait\b")
 HOOK_TEXT = ("Stop hook feedback", "PreToolUse", "PostToolUse", "SessionStart", "UserPromptSubmit", "Caveat:")
 WAITS_ON_ME = re.compile(r"agent-browser\s+wait\b|#\s*waits on lashaw", re.I)
-CDP_DRIVER = re.compile(r"cdp-driver\.mjs")
+CDP_DRIVER = re.compile(r"(?:cdp-driver|agent-browser-driver)\.mjs")
 STATE_VERSION = 3  # bump to make every cached parse start over (3: shell kinds, nested "subs")
 RECENT_MAX = 8
 
@@ -978,6 +979,104 @@ def ww_watch(data: dict, roots: list[str] | None = None) -> tuple[dict, list[str
     return files, done
 
 
+EDITS_MAX_LINES, EDITS_TTL = 2000, 6 * 3600
+
+
+def ww_record_edit(data: dict) -> None:
+    """An Edit/Write/MultiEdit/NotebookEdit finished: append {ts, session, path} (realpath) to <home>/state/try-again/edits.jsonl, shared by
+    every session so another session's ww_finish can tell the write was not its own. Bounded: past ~2000 lines, lines older than 6h go."""
+    path, session = (data.get("tool_input") or {}).get(EDIT_TOOLS.get(data.get("tool_name"), "file_path")), data.get("session_id") or ""
+    if not path or not session:
+        return
+    f = ta_marker("edits.jsonl")
+    f.parent.mkdir(parents=True, exist_ok=True)
+    with open(f, "a") as fh:
+        fh.write(json.dumps({"ts": time.time(), "session": session, "path": os.path.realpath(os.path.expanduser(path))}) + "\n")
+    lines = f.read_text().splitlines()
+    if len(lines) > EDITS_MAX_LINES:
+        keep = [x for x in lines if json.loads(x)["ts"] >= time.time() - EDITS_TTL]
+        f.write_text("".join(x + "\n" for x in keep))
+
+
+def ww_fold(p: str) -> str:
+    """realpath, case-folded on macOS (case-insensitive APFS: realpath does not fix the case of a path spelled ~/dev for ~/Dev)."""
+    r = os.path.realpath(p)
+    return r.casefold() if sys.platform == "darwin" else r
+
+
+def ww_foreign_edits(session: str, t0: float) -> list[str]:
+    """Paths another session's Edit/Write recorded in [t0, now]. A missing or unreadable edits.jsonl is a normal skip (nothing recorded)."""
+    out: list[str] = []
+    try:
+        lines = ta_marker("edits.jsonl").read_text().splitlines()
+    except OSError:
+        return out
+    for x in lines:
+        try:
+            r = json.loads(x)
+            if r["session"] != session and r["ts"] >= t0:
+                out.append(r["path"])
+        except (ValueError, KeyError, TypeError):
+            continue
+    return out
+
+
+def ww_same_file(foreign: list[str]):
+    """Predicate: is a path one of `foreign`? By (st_dev, st_ino) when the file exists, else by case-folded realpath (a deleted file)."""
+    ids, names = set(), {ww_fold(p) for p in foreign}
+    for p in foreign:
+        try:
+            st = os.stat(p)
+            ids.add((st.st_dev, st.st_ino))
+        except OSError:
+            continue
+
+    def same(p: str) -> bool:
+        try:
+            st = os.stat(p)
+            if (st.st_dev, st.st_ino) in ids:
+                return True
+        except OSError:
+            pass
+        return ww_fold(p) in names
+    return same
+
+
+def ww_ignored(top: str, rel: list[str]) -> set[str]:
+    """Repo-relative paths matching a glob in <top>/.write-watch-ignore (one per line, # comments; `**` is any depth; a pattern
+    ending in / or /** is everything under it). A missing or unreadable file is a normal skip (nothing ignored)."""
+    try:
+        pats = [x.strip() for x in (Path(top) / ".write-watch-ignore").read_text().splitlines()]
+    except OSError:
+        return set()
+    pats = [x + "**" if x.endswith("/") else x for x in pats if x and not x.startswith("#")]
+    if sys.platform == "darwin":  # case-insensitive filesystem: the spelling of a path or pattern must not matter
+        return {p for p in rel if any(fnmatch.fnmatchcase(p.casefold(), g.casefold()) for g in pats)}
+    return {p for p in rel if any(fnmatch.fnmatchcase(p, g) for g in pats)}
+
+
+def ww_head_moved(top: str, o: dict, n: dict, t0: int) -> set[str]:
+    """Paths a command that moved HEAD (commit, pull, switch, merge, rebase, reset) can be credited with. Status changes count except a
+    dirty->clean path whose file was not touched during the command (committed or switched away, not edited). A clean->clean path counts
+    only if the file was touched during the command and changed in a commit not on any remote-tracking ref (a pull brings remote commits)."""
+    def existed(p: str) -> bool:  # was the file on disk when the command started? (a deletion committed in-command is authored; one committed after an earlier rm is not)
+        if p in o["files"]:
+            return o["files"][p] is not None
+        return subprocess.run(["git", "-C", top, "cat-file", "-e", f"{o['head']}:{p}"], capture_output=True, timeout=2).returncode == 0
+
+    def touched(p: str) -> bool:  # ctime too, so a rename (mtime kept) counts; a file gone from disk counts if it existed at the start
+        try:
+            st = os.stat(os.path.join(top, p))
+            return max(st.st_mtime_ns, st.st_ctime_ns) >= t0
+        except OSError:
+            return existed(p)
+    names = {p for p in set(o["files"]) | set(n["files"]) if o["files"].get(p, "absent") != n["files"].get(p, "absent")}
+    names = {p for p in names if p in n["files"] or p not in o["files"] or touched(p)}
+    local = (ww_git(top, "log", "--no-renames", "--name-only", "--format=", "-z", n["head"], "--not", o["head"], "--remotes") or b"").decode(errors="replace")
+    names |= {p for p in local.split("\0") if p.strip() and p not in o["files"] and p not in n["files"] and touched(p)}
+    return names
+
+
 def ww_finish(snap: Path) -> None:
     """Diff a pre-command snapshot against the repo now, log the code/UI paths changed under the command's own tool_use_id, delete it."""
     try:
@@ -988,18 +1087,22 @@ def ww_finish(snap: Path) -> None:
     meta = old.get("meta") if isinstance(old, dict) else None
     if not meta:
         return
+    t0 = meta.get("t0") or 0
     changed: list[str] = []
     for o in old["repos"]:
         n = ww_snapshot(o["top"])
-        names = {p for p in set(o["files"]) | set(n["files"]) if o["files"].get(p, "absent") != n["files"].get(p, "absent")}
         if o["head"] != n["head"] and o["head"] and n["head"]:
-            names |= set((ww_git(o["top"], "diff", "--name-only", o["head"], n["head"]) or b"").decode().splitlines())
+            names = ww_head_moved(o["top"], o, n, t0)
+        else:
+            names = {p for p in set(o["files"]) | set(n["files"]) if o["files"].get(p, "absent") != n["files"].get(p, "absent")}
+        names -= ww_ignored(o["top"], sorted(names))
         changed += [os.path.join(o["top"], p) for p in sorted(names)]
     ow = old.get("watch") or {}
     if old.get("watch_roots"):
         nw, _ = ww_watch({"session_id": meta["session"], "cwd": meta.get("cwd", "")}, old["watch_roots"])
         changed += sorted(p for p in set(ow) | set(nw) if ow.get(p, "absent") != nw.get(p, "absent"))
-    paths = list(dict.fromkeys(p for p in changed if is_code(p, meta.get("cwd", ""))))
+    foreign = ww_same_file(ww_foreign_edits(meta["session"], t0 / 1e9)) if changed else (lambda p: False)
+    paths = list(dict.fromkeys(p for p in changed if is_code(p, meta.get("cwd", "")) and not foreign(p)))
     f = ta_marker(f"writes-{meta['session']}.jsonl")
     f.parent.mkdir(parents=True, exist_ok=True)
     with open(f, "a") as fh:

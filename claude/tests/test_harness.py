@@ -566,7 +566,7 @@ check("write-watch: cp is observed", ww("cp f.py g.py"), ([R + "/g.py"], "main")
 check("write-watch: a script that writes is observed (only the new file)", ww("python3 s.py"), ([R + "/out.py"], "main"))
 check("write-watch: a formatter-like script rewriting a tracked file is observed", ww("python3 fmt.py"), ([R + "/f.py"], "main"))
 check("write-watch: git checkout -- f.py (change leaves git status) is observed", ww("git checkout -- f.py"), ([R + "/f.py"], "main"))
-check("write-watch: a commit moves HEAD and lists the committed files", ww("git add -A && git -c user.email=t@t -c user.name=t commit -qm more"), lambda r: r and R + "/g.py" in r[0] and R + "/out.py" in r[0])
+check("write-watch: a commit moves HEAD; files written in the command are listed, files already dirty before it are not (committing is not authoring)", ww("echo y > g2.py && git add -A && git -c user.email=t@t -c user.name=t commit -qm more"), ([R + "/g2.py"], "main"))
 check("write-watch: docs are not code, SKILL.md is", ww("echo x >> README.md; echo y > SKILL.md"), ([R + "/SKILL.md"], "main"))
 check("write-watch: a read-only command writes no event", ww("cat f.py | grep a; git status"), None)
 check("write-watch: a command that changes nothing writes an empty event", ww("python3 -c pass"), ([], "main"))
@@ -579,6 +579,93 @@ mk.mkdir()
 G("init", "-q", cwd=mk); (mk / "a.py").write_text("1\n"); G("add", ".", cwd=mk); G("commit", "-qm", "i", cwd=mk)
 check("write-watch: a TMPDIR (mktemp-style) project counts when the cwd is inside it", ww("cp a.py b.py", cwd=mk), ([str(mk.resolve()) + "/b.py"], "main"))
 check("write-watch: bad stdin fails open and loud", (lambda r: (r.returncode, r.stdout, r.stderr.startswith("try-again hook error:")))(subprocess.run([str(H / "write-watch.py")], input="{nope", capture_output=True, text=True, env=ta_env)), (0, "", True))
+
+# issue #18: writes a command did not author (git moving HEAD, generated copies, another session's Edit)
+def ww_repo(name):
+    d = tmp / name
+    d.mkdir()
+    G("init", "-q", "-b", "main", cwd=d)
+    (d / "a.py").write_text("a\n"); (d / "b.py").write_text("b\n")
+    G("add", ".", cwd=d); G("commit", "-qm", "init", cwd=d)
+    return d, str(d.resolve())
+
+
+up, _ = ww_repo("wwup")
+bare = tmp / "wwbare.git"
+subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)])
+G("remote", "add", "origin", str(bare), cwd=up); G("push", "-q", "origin", "main", cwd=up)
+clone2 = tmp / "wwclone2"
+subprocess.run(["git", "clone", "-q", str(bare), str(clone2)])
+(clone2 / "a.py").write_text("changed upstream\n"); (clone2 / "new.py").write_text("n\n")
+G("add", ".", cwd=clone2); G("commit", "-qm", "upstream", cwd=clone2); G("push", "-q", "origin", "main", cwd=clone2)
+check("write-watch: git pull (HEAD moves to commits on a remote-tracking ref) credits nothing", ww("git pull -q", cwd=up), ([], "main"))
+
+lc, LC = ww_repo("wwlocal")
+(lc / "a.py").write_text("dirty a\n"); (lc / "b.py").write_text("dirty b\n")
+check("write-watch: git commit of files already dirty before the command credits nothing", ww("git -c user.email=t@t -c user.name=t commit -qam m", cwd=lc), ([], "main"))
+check("write-watch: a local commit of a file edited in the same command is credited", ww("echo x >> a.py && git -c user.email=t@t -c user.name=t commit -qam m2", cwd=lc), ([LC + "/a.py"], "main"))
+(lc / "b.py").write_text("dirty again\n")
+check("write-watch: git checkout -- f (revert, HEAD unmoved) is still credited", ww("git checkout -- b.py", cwd=lc), ([LC + "/b.py"], "main"))
+
+dl, DL = ww_repo("wwdel")
+CM = "git -c user.email=t@t -c user.name=t commit -q"
+check("write-watch: rm of a tracked file committed in the same command is credited", ww(f"rm a.py; {CM}am del", cwd=dl), ([DL + "/a.py"], "main"))
+(dl / "b.py").unlink()
+check("write-watch: a file deleted BEFORE the command and merely committed in it is not credited", ww(f"{CM}am del2", cwd=dl), ([], "main"))
+(dl / "c.py").write_text("c\n"); G("add", ".", cwd=dl); G("commit", "-qm", "c", cwd=dl)
+check("write-watch: git mv + commit credits the new name and the deleted old name", ww(f"git mv c.py d.py && {CM}m mv", cwd=dl), ([DL + "/c.py", DL + "/d.py"], "main"))
+
+(lc / ".write-watch-ignore").write_text("# generated\ngen/**\n")
+check("write-watch: paths matching .write-watch-ignore are dropped", ww("mkdir -p gen src && echo 1 > gen/x.py && echo 2 > src/y.py", cwd=lc), ([LC + "/src/y.py"], "main"))
+(lc / ".write-watch-ignore").unlink()
+
+
+def ww_edit(session, path, ts=None):
+    ta_hook("write-watch.py", {"session_id": session, "tool_name": "Edit", "tool_input": {"file_path": str(path)}, "tool_use_id": "e" + session, "cwd": str(lc), "hook_event_name": "PostToolUse"})
+    if ts is not None:  # backdate the record just written
+        f = ta / "state/try-again/edits.jsonl"
+        L = f.read_text().splitlines()
+        r = json.loads(L[-1]); r["ts"] = ts
+        f.write_text("".join(x + "\n" for x in L[:-1] + [json.dumps(r)]))
+
+
+def ww_mid(cmd, edits):
+    """Like ww, but run `edits` (a callable) between the command's Pre and Post."""
+    ww_n[0] += 1
+    base = {"session_id": "wsx", "tool_name": "Bash", "tool_input": {"command": cmd}, "tool_use_id": f"tu{ww_n[0]}", "cwd": str(lc)}
+    ta_hook("write-watch.py", {**base, "hook_event_name": "PreToolUse"})
+    subprocess.run(cmd, shell=True, cwd=lc)
+    edits()
+    ta_hook("write-watch.py", {**base, "hook_event_name": "PostToolUse"})
+    return [json.loads(x) for x in (ta / "state/try-again/writes-wsx.jsonl").read_text().splitlines()][-1]["paths"]
+
+
+check("write-watch: another session's Edit during the window is dropped",
+      ww_mid("echo 1 > o1.py && echo 2 > o2.py", lambda: ww_edit("other-sess", lc / "o1.py")), [LC + "/o2.py"])
+check("write-watch: the same session's own Edit is not dropped",
+      ww_mid("echo 1 > p1.py", lambda: ww_edit("wsx", lc / "p1.py")), [LC + "/p1.py"])
+check("write-watch: another session's Edit from before the command started is not dropped",
+      ww_mid("echo 1 > q1.py", lambda: ww_edit("other-sess", lc / "q1.py", ts=time.time() - 3600)), [LC + "/q1.py"])
+def upcase_dir(path):
+    """The same file spelled with one directory component upper-cased, or None on a case-sensitive filesystem."""
+    alt = str(path).replace("/wwlocal/", "/WWLOCAL/")
+    return alt if os.path.exists(alt) else None
+
+
+ALT = upcase_dir(lc / "src" / "y.py") if (lc / "src" / "y.py").exists() else None
+if ALT:
+    check("write-watch: another session's Edit spelled in a different case is still dropped",
+          ww_mid("echo 1 > r1.py && echo 2 > r2.py", lambda: ww_edit("other-sess", upcase_dir(lc / "r1.py"))), [LC + "/r2.py"])
+    (lc / ".write-watch-ignore").write_text("src/**\n")
+    check("write-watch: .write-watch-ignore matches when the command's cwd uses the other case",
+          ww("echo 1 > src/ig.py && echo 2 > ok.py", cwd=Path(upcase_dir(lc))), ([LC + "/ok.py"], "main"))
+    (lc / ".write-watch-ignore").unlink()
+else:
+    print("NOTE: case-sensitive temp filesystem, case-spelling write-watch tests skipped")
+ew = ta / "state/try-again/edits.jsonl"
+ew.write_text("".join(json.dumps({"ts": time.time() - 7 * 3600, "session": "o", "path": "/x"}) + "\n" for _ in range(2001)))
+ww_edit("o", lc / "z.py")
+check("write-watch: edits.jsonl past 2000 lines drops lines older than 6h", len(ew.read_text().splitlines()), 1)
 # orphan snapshots: recovered only by their own agent's stop; PostToolUseFailure; expiry
 def ww_pre(cmd, tid, session, cwd=None, agent=None, kind="general-purpose"):
     base = {"session_id": session, "tool_name": "Bash", "tool_input": {"command": cmd}, "tool_use_id": tid, "cwd": str(cwd or repo), **({"agent_id": agent, "agent_type": kind} if agent else {})}
