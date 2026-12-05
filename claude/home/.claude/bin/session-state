@@ -349,19 +349,345 @@ def last_status(report: str) -> str | None:
     return m.group(1).lower() if m else None
 
 
+EDIT_TOOLS = {"Edit": "file_path", "Write": "file_path", "MultiEdit": "file_path", "NotebookEdit": "notebook_path"}
+NOT_CODE_EXT = (".md", ".mdx", ".txt", ".rst")
+UI_EXT = (".html", ".htm", ".css", ".scss", ".sass", ".less", ".jsx", ".tsx", ".vue", ".svelte", ".astro", ".swift", ".xib", ".storyboard")
+INSTRUCTION_NAMES = {"SKILL.md", "CLAUDE.md", "AGENTS.md", "GEMINI.md"}  # instruction code in this harness, not docs
+INSTRUCTION_DIRS = {"skills", "agents", "commands", "hooks", "prompts"}
+TEMP_PREFIXES = ("/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/", "$TMPDIR", "${TMPDIR}")
+MKTEMP_DIR = re.compile(r"/tmp\.[A-Za-z0-9]{4,}(?=/|$)")
+EXCLUDED_EDITORS = {"implementer", "verifier", "reviewer", "Explore"}  # their edits are not "the main session's own change"
+BASH_WRITE_FALLBACK = re.compile(r"(?:^|[\s;&|])(?:sed\s+-\w*i|perl\s+-\w*i|git\s+apply|patch|tee)\b|>>?\s*[^\s&>]")
+INTERP = re.compile(r"(?:^|[\s;&|(])(?:python3?|node|perl|ruby|osascript)\b")
+INTERP_WRITE = re.compile(
+    r"open\s*\([^)]*?,\s*(?:mode\s*=\s*)?['\"][^'\"]*[wax+][^'\"]*['\"]|\.write_text\(|\.write_bytes\(|json\.dump\(|shutil\.(?:copy\w*|move)\(|os\.(?:replace|rename)\("
+    r"|writeFile|appendFile|createWriteStream|open\s*\(?[^;\n]*['\"]\s*>>?")
+SEGMENT_END = {";", "&&", "||", "|", "&", "(", ")", "\n", ";;", "|&"}
+
+
+def is_code(path: str, cwd: str = "") -> bool:
+    """A written path counts as code/UI unless it is /dev/null, scratchpad, memory, a plan, under a temp dir or a mktemp-style dir (unless the
+    session's cwd is inside it) or docs (.md .mdx .txt .rst, except SKILL/CLAUDE/AGENTS/GEMINI.md and anything under skills/agents/commands/hooks/prompts)."""
+    p = os.path.expanduser(path.strip())
+    if p == "?":
+        return True  # unknown write: fail closed (a nag, never a trap)
+    if p == "/dev/null" or "/scratchpad/" in p + "/" or ("/.claude/projects/" in p and "/memory/" in p) or "/.claude/plans/" in p:
+        return False
+    m = MKTEMP_DIR.search(p)
+    if m:
+        pre = p[:m.end()]
+        inside = lambda c, d: c == d or c.startswith(d + "/")  # noqa: E731
+        if not (cwd and (inside(cwd, pre) or inside(os.path.realpath(cwd), os.path.realpath(pre)))):  # /var vs /private/var
+            return False
+    if p.startswith(TEMP_PREFIXES) and not (cwd and any(os.path.realpath(cwd) == os.path.realpath(t) or os.path.realpath(cwd).startswith(os.path.realpath(t) + "/")
+                                                           for t in ("/tmp", "/var/folders"))):
+        return False  # temp space, unless the session itself lives in it (a project under TMPDIR)
+    parts = p.split("/")
+    if p.lower().endswith(NOT_CODE_EXT) and parts[-1] not in INSTRUCTION_NAMES and not INSTRUCTION_DIRS.intersection(parts[:-1]):
+        return False
+    return True
+
+
+WRAPPERS = {"sudo", "xargs", "time", "nohup", "env", "command", "exec", "then", "do", "else", "!", "builtin"}
+READ_ONLY = {"cat", "grep", "rg", "ls", "head", "tail", "wc", "jq", "pwd", "which", "file", "stat", "echo", "printf", "cd", "test", "[", "[[",
+             "true", "false", "sort", "uniq", "cut", "tr", "basename", "dirname", "date"}
+READ_ONLY_GIT = {"diff", "status", "log", "show", "branch", "rev-parse"}
+FIND_WRITES = {"-exec", "-execdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls", "-ok", "-okdir"}
+
+
+def _tokens(cmd: str) -> list[str]:
+    import shlex
+    cmd = re.sub(r"<<-?\s*['\"]?(\w+)['\"]?[^\n]*\n.*?\n\s*\1\s*(?:\n|$)", "\n", cmd, flags=re.S)  # heredoc bodies are data
+    lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
+    lex.whitespace_split = False
+    lex.wordchars += "$@%+,:{}"  # so $VAR/path stays one word
+    return list(lex)
+
+
+def is_read_only(cmd: str) -> bool:
+    """True when every pipeline/;/&& segment is an allowlisted read-only command with no redirect to a path other than /dev/null."""
+    if "`" in cmd:
+        return False
+    try:
+        toks = _tokens(cmd)
+    except ValueError:
+        return False
+    seg: list[str] = []
+    for t in toks + [";"]:
+        if t not in SEGMENT_END:
+            seg.append(t)
+            continue
+        for i, w in enumerate(seg):
+            if w in (">", ">>", ">|") and (i + 1 >= len(seg) or seg[i + 1] != "/dev/null"):
+                return False
+        args = [w for w in seg if w not in (">", ">>", ">|", "<", ">&", "<&")]
+        seg = []
+        while args and re.fullmatch(r"\w+=\S*", args[0]):
+            args.pop(0)
+        if not args:
+            continue
+        w = args[0]
+        if w == "git":
+            rest = args[1:]
+            while rest and rest[0].startswith("-"):
+                rest = rest[2:] if rest[0] in ("-C", "-c") else rest[1:]
+            if not rest or rest[0] not in READ_ONLY_GIT:
+                return False
+        elif w == "find":
+            if FIND_WRITES.intersection(args):
+                return False
+        elif w not in READ_ONLY:
+            return False
+    return True
+
+
+def _nonflags(args: list[str], values: tuple = ()) -> list[str]:
+    out, skip = [], False
+    for a in args:
+        if skip:
+            skip = False
+        elif a in values:
+            skip = True
+        elif a and not a.startswith("-"):
+            out.append(a)
+    return out
+
+
+def more_writes(w: str, rest: list[str], cwd: str) -> list[str]:
+    """Paths written by cp/mv/rm/touch/..., curl -o, wget -O, dd of=, sh -c, git working-tree commands and in-place formatters ("?" when unknown)."""
+    if w in ("cp", "mv", "install", "rsync", "ln"):
+        nf = _nonflags(rest, ("-t", "-S", "-m", "-e"))
+        return (nf if w == "mv" else nf[-1:]) or ["?"]
+    if w in ("rm", "touch", "truncate"):
+        return _nonflags(rest, ("-s", "--size", "-r", "--reference", "-t", "-d")) or ["?"]
+    if w == "curl":
+        got = [rest[j + 1] for j, a in enumerate(rest[:-1]) if a in ("-o", "--output")] + [a.split("=", 1)[1] for a in rest if a.startswith("--output=")]
+        return got or (["?"] if any(a in ("-O", "--remote-name") for a in rest) else [])
+    if w == "wget":
+        return [rest[j + 1] for j, a in enumerate(rest[:-1]) if a in ("-O", "--output-document")]
+    if w == "dd":
+        return [a[3:] for a in rest if a.startswith("of=")]
+    if w in ("sh", "bash", "zsh"):
+        ci = next((j for j, a in enumerate(rest) if re.fullmatch(r"-\w*c", a)), None)
+        if ci is not None and ci + 1 < len(rest):
+            return bash_writes(rest[ci + 1], cwd)
+        return ["?"] if _nonflags(rest) else []  # a script file: what it writes is unknown
+    if w == "git":
+        while rest and rest[0].startswith("-"):
+            rest = rest[2:] if rest[0] in ("-C", "-c") else rest[1:]
+        sub, r = (rest[0], rest[1:]) if rest else ("", [])
+        if sub == "checkout":
+            if "--" in r:
+                return _nonflags(r[r.index("--") + 1:]) or ["?"]
+            return [] if any(a in ("-b", "-B") for a in r) else ["?"]
+        if sub == "restore":
+            return _nonflags(r, ("-s", "--source")) or ["?"]
+        if sub in ("merge", "pull", "rebase", "cherry-pick", "am", "revert", "switch", "clean") or (sub == "reset" and "--hard" in r):
+            return ["?"]
+        if sub == "stash":
+            return [] if r[:1] and r[0] in ("list", "show") else ["?"]
+        return []
+    fmt = {"black": "--check" not in rest and "--diff" not in rest, "prettier": "--write" in rest or "-w" in rest, "eslint": "--fix" in rest,
+           "gofmt": "-w" in rest, "rustfmt": "--check" not in rest, "swiftformat": "--lint" not in rest and "--dryrun" not in rest,
+           "clang-format": "-i" in rest, "ruff": bool(rest) and (rest[0] == "format" and "--check" not in rest and "--diff" not in rest or "--fix" in rest)}
+    if fmt.get(w):
+        return [a for a in _nonflags(rest) if a not in ("format", "check")] or ["?"]
+    return []
+
+
+EXPR = r"""(f?['"][^'"]*['"]|[\w.]+(?:\[\d+\])?)"""
+TARGET_PATTERNS = [re.compile(x) for x in (
+    r"""open\s*\(\s*""" + EXPR + r"""\s*,\s*(?:mode\s*=\s*)?['"][^'"]*[wax+]""",
+    r"""Path\(\s*""" + EXPR + r"""\s*\)\s*\.(?:write_text|write_bytes)\(""",
+    r"""\b(\w+)\.(?:write_text|write_bytes)\(""",
+    r"""shutil\.(?:copy\w*|move)\(\s*[^,()]+,\s*""" + EXPR,
+    r"""os\.(?:replace|rename)\(\s*[^,()]+,\s*""" + EXPR,
+    r"""(?:writeFile|writeFileSync|appendFile|appendFileSync|createWriteStream)\(\s*""" + EXPR,
+    r"""open\s*\(?\s*\w+\s*,\s*['"]>>?\s*([^'"]+)['"]""",
+    r"""open\s*\(?\s*\w+\s*,\s*['"]>>?['"]\s*,\s*""" + EXPR)]
+ASSIGN = re.compile(r"""\b(\w+)\s*=\s*(?:Path\(\s*)?(['"][^'"]+['"])\s*\)?""")
+
+
+def interp_targets(body: str, args: list[str]) -> list[str]:
+    """Write targets in an interpreter body: a literal, an identifier assigned a literal/Path(literal), or sys.argv[n] mapped to the
+    nth path-like command-line argument; "?" when unresolvable. Quoted paths used for anything else are ignored."""
+    env = {m.group(1): m.group(2).strip("'\"") for m in ASSIGN.finditer(body)}
+
+    def resolve(x: str) -> str:
+        m = re.fullmatch(r"(?:sys|process)\.argv\[(\d+)\]", x)
+        if m:
+            i = int(m.group(1)) - (2 if x.startswith("process") else 1)
+            return args[i] if 0 <= i < len(args) else "?"
+        if x[:1] in "'\"":
+            return x.strip("'\"")
+        return env.get(x, "?")  # f-strings, concatenation and unknown names are unresolvable
+    out = list(dict.fromkeys(resolve(m.group(1)) for pat in TARGET_PATTERNS for m in pat.finditer(body)))
+    spans = [m.span() for pat in TARGET_PATTERNS for m in pat.finditer(body)]
+    if "?" not in out and unresolved_write(body, spans):
+        out.append("?")
+    return out
+
+
+READ_MODE = re.compile(r"""(?:mode\s*=\s*)?['"]r[bt]?['"]""")
+ALWAYS_WRITE = re.compile(r"os\.write\(|\.touch\(|os\.system\(|\bsubprocess\b|popen|\bexec\(|\beval\(|child_process|execSync|\bspawn|\bsystem\(|File\.write|IO\.write")
+
+
+def unresolved_write(body: str, spans: list) -> bool:
+    """A write-capable token in an interpreter body that interp_targets did not resolve to a path (fail closed)."""
+    covered = lambda i: any(a <= i < b for a, b in spans)  # noqa: E731
+    if ALWAYS_WRITE.search(body) and any(not covered(m.start()) for m in ALWAYS_WRITE.finditer(body)):
+        return True
+    if "`" in body and re.search(r"\b(?:perl|ruby)\b", body):
+        return True
+    for m in re.finditer(r"os\.open\(([^)]*)\)", body):
+        if not (("O_RDONLY" in m.group(1)) and not re.search(r"O_WRONLY|O_RDWR|O_CREAT", m.group(1))):
+            return True
+    for m in re.finditer(r"(?<![\w.])open\s*\(([^)]*)\)|(?<!os)\.open\s*\(([^)]*)\)", body):
+        if covered(m.start()) or covered(m.end() - 1):
+            continue
+        if m.group(1) is not None:  # builtin open(path[, mode]): the mode is the second argument
+            mode = m.group(1).split(",", 1)[1].strip() if "," in m.group(1) else ""
+        else:  # <receiver>.open([mode]): any receiver, the mode is the first argument
+            mode = m.group(2).strip()
+        if mode and not READ_MODE.fullmatch(mode):
+            return True
+    return False
+
+
+def bash_writes(cmd: str, cwd: str = "") -> list[str]:
+    """Paths a Bash command writes: `>`/`>>` redirects, tee, sed -i, perl -i; "?" for git apply / patch or anything unparseable."""
+    original = cmd
+    cmd = re.sub(r"<<-?\s*['\"]?(\w+)['\"]?[^\n]*\n.*?\n\s*\1\s*(?:\n|$)", "\n", cmd, flags=re.S)  # heredoc bodies are data
+    try:
+        toks = _tokens(original)
+    except ValueError:
+        return ["?"] if BASH_WRITE_FALLBACK.search(cmd) else []
+    out: list[str] = []
+    interp_args: list[str] = []
+    seg: list[str] = []
+    for t in toks + [";"]:
+        if t not in SEGMENT_END:
+            seg.append(t)
+            continue
+        for i, w in enumerate(seg):
+            if w in (">", ">>", ">|") and i + 1 < len(seg):
+                out.append(seg[i + 1])
+        args = [w for w in seg if w not in (">", ">>", ">|", "<", ">&", "<&")]
+        for i, w in enumerate(seg):
+            if w in (">", ">>", ">|", "<") and i + 1 < len(seg) and seg[i + 1] in args:
+                args.remove(seg[i + 1])
+        cmd_pos, j = set(), 0
+        while j < len(args) and re.fullmatch(r"\w+=\S*", args[j]):
+            j += 1
+        while j < len(args):  # the command word, also behind sudo/xargs/time/...
+            cmd_pos.add(j)
+            if args[j] not in WRAPPERS:
+                break
+            j += 1
+            while j < len(args) and args[j].startswith("-"):
+                j += 1
+        for i, w in enumerate(args):
+            if w in ("python", "python3", "node", "perl", "ruby", "osascript") and not w.startswith("-"):
+                body = {args[j + 1] for j in range(i + 1, len(args) - 1) if args[j] in ("-c", "-e", "-E")}  # the code itself is not a path
+                interp_args += [a for a in args[i + 1:] if a not in body and not a.startswith("-") and a and not re.search(r"[\s;()]", a) and ("/" in a or re.search(r"\.\w+$", a))]
+            if w == "tee":
+                out += [a for a in args[i + 1:] if not a.startswith("-")] or ["?"]
+            elif w in ("sed", "perl") and any(re.fullmatch(r"-[A-Za-z]*i[^\s]*", a) for a in args[i + 1:]):
+                rest, skip = [], False
+                for a in args[i + 1:]:
+                    if skip:
+                        skip = False
+                    elif a in ("-e", "-f"):
+                        skip = True
+                    elif a and not a.startswith("-"):  # '' is BSD sed's empty -i suffix
+                        rest.append(a)
+                has_script_flag = any(a in ("-e", "-f") for a in args[i + 1:]) or w == "perl" and any(re.fullmatch(r"-\w*e", a) for a in args[i + 1:])
+                files = rest if has_script_flag else rest[1:]
+                out += files or ["?"]
+            elif w == "patch" or (w == "git" and "apply" in args[i + 1:i + 3]):
+                out.append("?")
+            elif i in cmd_pos:
+                out += more_writes(w, args[i + 1:], cwd)
+        seg = []
+    if INTERP.search(cmd):  # an interpreter body: its write targets; any write-capable token left unresolved makes it unknown
+        targets = interp_targets(original, interp_args)
+        out += targets or (["?"] if INTERP_WRITE.search(original) else [])
+    env = {"HOME": str(HOME), **dict(re.findall(r"(?:^|[\s;&|])([A-Za-z_]\w*)=([^\s;&|]+)", cmd))}  # simple VAR=/path assignments in the same command
+    out = [re.sub(r"\$\{?(\w+)\}?", lambda m: env.get(m.group(1), m.group(0)), p) for p in out]
+    cds = [c.strip("'\"") for c in re.findall(r"(?:^|[;&|\n]\s*)cd\s+([^\s;&|]+)", original)]
+    base = next((c for c in reversed(cds) if c.startswith("/")), cwd)
+    return [abs_path(p, base) for p in out]
+
+
+def abs_path(p: str, base: str) -> str:
+    """A relative path resolved against `base` (a cwd or an earlier `cd`); ~ expands; $VAR and unknown "?" stay as they are."""
+    if p.startswith("~"):
+        p = os.path.expanduser(p)
+    if not base or p == "?" or p.startswith(("/", "$")):
+        return p
+    return os.path.normpath(os.path.join(base, p))
+
+
+def tool_writes(name: str, inp, cwd: str = "") -> list[str]:
+    """Code/UI paths a tool_use writes (Edit/Write/MultiEdit/NotebookEdit, or a file-writing Bash command)."""
+    inp = inp if isinstance(inp, dict) else {}
+    if name in EDIT_TOOLS:
+        paths = [abs_path(str(inp.get(EDIT_TOOLS[name]) or "?"), cwd)]
+    elif name == "Bash":
+        paths = bash_writes(str(inp.get("command", "")), cwd)
+    else:
+        return []
+    return [p for p in paths if is_code(p, cwd)]
+
+
+def sub_edit_ids(path) -> list[tuple[str, str]]:
+    """(tool_use id, code/UI path) written in a subagent transcript, in order."""
+    out: list[tuple[str, str]] = []
+    try:
+        with open(path, "rb") as fh:
+            for raw in fh:
+                if b"tool_use" not in raw or not (b"Edit" in raw or b"Write" in raw or b"Bash" in raw):
+                    continue
+                try:
+                    entry = json.loads(raw)
+                except ValueError:
+                    continue
+                content = (entry.get("message") or {}).get("content")
+                for b in content if isinstance(content, list) else []:
+                    if isinstance(b, dict) and b.get("type") == "tool_use":
+                        out += [(str(b.get("id")), x) for x in tool_writes(b.get("name"), b.get("input"), str(entry.get("cwd") or ""))]
+    except OSError:
+        pass
+    return out
+
+
+def sub_edits(path) -> list[str]:
+    """Code/UI paths written in a subagent transcript, in order."""
+    return [p for _, p in sub_edit_ids(path)]
+
+
+def ui_note(paths: list[str]) -> str:
+    return (" UI files changed: the verifier must check the rendered result (screenshot at desktop and 390px width)."
+            if any(p.lower().endswith(UI_EXT) for p in paths) else "")
+
+
 def retry_state(transcript_path) -> dict:
     """Try-again view of a main-session transcript, one single pass (no cache), keyed by implementer agent id in launch order:
-      {T: {"statuses": [STATUS per report, None if missing], "report_orders": [position per report], "sends": [SendMessage positions to T], "attempt": 1 + real retries (FAIL checks followed by a SendMessage),
+      {T: {"statuses": [STATUS per report, None if missing], "report_orders": [position per report], "sends": [SendMessage positions to T], "attempt": 1 + real retries (FAIL checks followed by a SendMessage), "agent_transcript": path,
            "verifiers": [{"id", "verdict": PASS|FAIL|CANT-RUN|UNKNOWN|None (still running), "failure", "launch", "done", "sends_after", "attempt"}]}}
     A SendMessage to a verifier that already reported is a new check at that position (id "<verifier>#n"), pending until its next report.
     Agent launches come from Agent tool_use blocks, ids from async launch results (toolUseResult.agentId), reports from a
     synchronous tool_result or a <task-notification> <result> (user entry, queue-operation or attachment, de-duplicated).
-    A verifier is any launch whose prompt has `Retry-target: T`. Raises OSError (unreadable) or ValueError (bad JSON line)."""
+    A verifier is any launch whose prompt has `Retry-target: T`. The pseudo-target "main" (present when the main session or a
+    non-implementer/verifier/reviewer/Explore subagent wrote code/UI, or a verifier names it) has "edits": [(position, path)] and
+    "sends" = edit positions, so a retry is an edit. Raises OSError (unreadable) or ValueError (bad JSON line)."""
     launches: dict[str, dict] = {}  # tool_use id -> {type, prompt, order}
     agents: dict[str, dict] = {}    # agent id -> {type, prompt, launch, reports: [(order, text)]}
     sends: dict[str, list[int]] = {}
     seen: set[str] = set()
 
+    bash_order: dict[str, int] = {}  # Bash tool_use id -> position, to place write-watch events
+    main_edits: list[tuple[int, str]] = []  # code/UI paths the main session wrote, by position
     early: dict[str, list] = {}  # a foreground agent's hand-back is logged before its launch result
 
     def report(aid: str, text: str, order: int) -> None:
@@ -383,9 +709,11 @@ def retry_state(transcript_path) -> dict:
                 seen.add(block)
                 report(tid.group(1), res.group(1).strip(), order)
 
+    n_lines = 0
     with open(transcript_path, "rb") as fh:
         for order, raw in enumerate(fh):
-            if not (b"subagent_type" in raw or b"task-notification" in raw or b"agent-message" in raw or b"SendMessage" in raw
+            n_lines = order + 1
+            if not (b"subagent_type" in raw or b"task-notification" in raw or (b"tool_use" in raw and (b"Edit" in raw or b"Write" in raw or b"Bash" in raw)) or b"agent-message" in raw or b"SendMessage" in raw
                     or (b"tool_result" in raw and any(t.encode() in raw for t in launches))):
                 continue
             try:
@@ -410,6 +738,10 @@ def retry_state(transcript_path) -> dict:
                         launches[b.get("id")] = {"type": inp["subagent_type"], "prompt": str(inp.get("prompt", "")), "order": order}
                     elif b.get("name") == "SendMessage" and inp.get("to"):
                         sends.setdefault(str(inp["to"]), []).append(order)
+                    else:
+                        if b.get("name") == "Bash":
+                            bash_order[b.get("id")] = order
+                        main_edits.extend((order, p) for p in tool_writes(b.get("name"), inp, str(entry.get("cwd") or "")))
             elif kind == "user":
                 for t in texts(content):
                     note(t, order)
@@ -435,11 +767,9 @@ def retry_state(transcript_path) -> dict:
         fm = FAILURE_LINE.search(text)
         return (vm.group(1).upper() if vm else "UNKNOWN"), (fm.group(1).strip() if fm else "")
 
-    out: dict[str, dict] = {}
-    for tid, a in agents.items():
-        if a["type"] != "implementer":
-            continue
-        mine = sends.get(tid, [])
+    def checks(tid: str, mine: list[int]) -> list[dict]:
+        """Verifier checks of `tid` (launches whose brief has `Retry-target: tid`), each annotated against `mine`, the positions of
+        its retries (SendMessages to an implementer, edits by the main session for the pseudo-target `main`)."""
         vs = []
         for vid, v in agents.items():
             m = RETRY_TARGET.search(v["prompt"])
@@ -461,13 +791,70 @@ def retry_state(transcript_path) -> dict:
         vs.sort(key=lambda x: x["launch"])
         dones = sorted(x["done"] for x in vs if x["done"] is not None)
 
-        def retried(f: dict) -> bool:  # a FAIL followed by a SendMessage before the next check reported (follow-ups don't add attempts)
+        def retried(f: dict) -> bool:  # a FAIL followed by a retry before the next check reported (follow-ups don't add attempts)
             nxt = next((d for d in dones if d > f["done"]), float("inf"))
             return f["verdict"] == "FAIL" and any(f["done"] < x < nxt for x in mine)
         for x in vs:
             x["attempt"] = 1 + sum(1 for f in vs if f["done"] is not None and (x["done"] is None or f["done"] < x["done"]) and f is not x and retried(f))
+        return vs
+
+    def attempt_of(vs: list[dict], mine: list[int]) -> int:
+        dones = sorted(x["done"] for x in vs if x["done"] is not None)
+        return 1 + sum(1 for f in vs if f["verdict"] == "FAIL" and f["done"] is not None
+                       and any(f["done"] < x < next((d for d in dones if d > f["done"]), float("inf")) for x in mine))
+
+    # write-watch.py events: what a Bash command actually changed in a git repo, by tool_use id
+    seen_writes: dict[str, dict] = {}
+    try:
+        for line in (ta_home() / "state" / "try-again" / f"writes-{Path(transcript_path).stem}.jsonl").read_text().splitlines():
+            try:
+                ev = json.loads(line)
+                seen_writes[str(ev["tool_use_id"])] = ev
+            except (ValueError, KeyError, TypeError):
+                continue
+    except OSError:
+        pass
+    observed: dict[str, list[str]] = {}  # implementer id -> paths its Bash commands changed
+    def covered(ev: dict | None, p: str) -> bool:  # an observed command's paths replace the parser's inside the repos it covered, and its "?"
+        if not ev:
+            return False
+        rp = os.path.realpath(p)
+        return p == "?" or any(rp == os.path.realpath(t) or rp.startswith(os.path.realpath(t) + "/") for t in ev.get("repos") or [])
+    by_order = {bash_order[i]: ev for i, ev in seen_writes.items() if i in bash_order}
+    main_edits = [(o, p) for o, p in main_edits if not covered(by_order.get(o), p)]
+    for ev in seen_writes.values():
+        who, kind, paths = str(ev.get("agent") or "main"), ev.get("agent_type"), [x for x in ev.get("paths") or [] if isinstance(x, str)]
+        if who == "main":
+            main_edits.extend((bash_order.get(str(ev["tool_use_id"]), n_lines), p) for p in paths)
+        elif kind == "implementer":
+            observed.setdefault(who, []).extend(paths)
+    sdir = Path(transcript_path).parent / Path(transcript_path).stem / "subagents"
+    for f in sorted(sdir.glob("agent-*.jsonl")) if sdir.is_dir() else []:  # code written by subagents that are not implementer/verifier/reviewer/Explore
+        aid = f.stem[len("agent-"):]
+        try:
+            kind = json.loads(f.with_suffix(".meta.json").read_text()).get("agentType")
+        except (OSError, ValueError):
+            kind = None
+        if (kind or agents.get(aid, {}).get("type")) in EXCLUDED_EDITORS:
+            continue
+        reps = agents.get(aid, {}).get("reports") or []
+        pos = reps[-1][0] if reps else n_lines  # still running or unknown: the edit counts as latest
+        main_edits.extend((pos, p) for i, p in sub_edit_ids(f) if not covered(seen_writes.get(i), p))
+        main_edits.extend((pos, p) for ev in seen_writes.values() if ev.get("agent") == aid for p in ev.get("paths") or [])
+    main_edits.sort()
+
+    out: dict[str, dict] = {}
+    for tid, a in agents.items():
+        if a["type"] != "implementer":
+            continue
+        mine = sends.get(tid, [])
+        vs = checks(tid, mine)
         out[tid] = {"statuses": [last_status(t) for _, t in a["reports"]], "report_orders": [o for o, _ in a["reports"]], "sends": mine,
-                    "attempt": 1 + sum(1 for f in vs if f["done"] is not None and retried(f)), "verifiers": vs}
+                    "attempt": attempt_of(vs, mine), "verifiers": vs, "agent_transcript": str(sdir / f"agent-{tid}.jsonl"), "observed": observed.get(tid, [])}
+    mine = [o for o, _ in main_edits]
+    mvs = checks("main", mine)
+    if main_edits or mvs:
+        out["main"] = {"statuses": [], "report_orders": [], "sends": mine, "attempt": attempt_of(mvs, mine), "verifiers": mvs, "edits": main_edits}
     return out
 
 
@@ -498,6 +885,152 @@ def ta_once(key: str) -> bool:
         return True
     except FileExistsError:
         return False
+
+
+MAX_REPOS, MAX_FILES, SNAP_TTL = 3, 5000, 6 * 3600
+
+
+def ww_git(cwd: str, *args: str) -> bytes | None:
+    r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, timeout=2)
+    return r.stdout if r.returncode == 0 else None
+
+
+def ww_top(d: str) -> str | None:
+    out = ww_git(d, "rev-parse", "--show-toplevel") if os.path.isdir(d) else None
+    return out.decode().strip() if out else None
+
+
+def ww_repos(cmd: str, cwd: str) -> list[str]:
+    """Git repos a command touches: the one holding cwd, and those of absolute paths in the command."""
+    tops: list[str] = []
+    cands = [cwd] + [p if os.path.isdir(p) else os.path.dirname(p) for p in re.findall(r"(?<![\w.])/[\w./@+-]+", cmd) if os.path.exists(p)]
+    for d in cands:
+        if d and not any(d == t or d.startswith(t + "/") for t in tops) and len(tops) < MAX_REPOS:
+            t = ww_top(d)
+            if t and t not in tops:
+                tops.append(t)
+    return tops
+
+
+def ww_snapshot(top: str) -> dict:
+    """HEAD plus git status with (size, mtime_ns) of every listed path."""
+    head = (ww_git(top, "rev-parse", "HEAD") or b"").decode().strip()
+    raw = (ww_git(top, "status", "--porcelain=v1", "-z", "--untracked-files=all") or b"").decode(errors="replace").split("\0")
+    files: dict[str, list | None] = {}
+    skip = False
+    for e in raw:
+        if skip:
+            skip = False
+            continue
+        if len(e) < 4:
+            continue
+        skip = e[0] in "RC" or e[1] in "RC"  # a rename lists the old name next
+        try:
+            st = os.stat(os.path.join(top, e[3:]))
+            files[e[3:]] = [st.st_size, st.st_mtime_ns]
+        except OSError:
+            files[e[3:]] = None  # deleted
+        if len(files) >= MAX_FILES:
+            break
+    return {"top": top, "head": head, "files": files}
+
+
+WATCH_SKIP = {"node_modules", ".git", "__pycache__"}
+WATCH_FILE_CAP, WATCH_MS_CAP = 5000, 100
+
+
+def watch_roots() -> list[str]:
+    """Non-git places worth watching: <home>/write-watch-roots (one path per line) if present, else the harness defaults."""
+    try:
+        return [os.path.expanduser(x.strip()) for x in (ta_home() / "write-watch-roots").read_text().splitlines() if x.strip()]
+    except OSError:
+        c = HOME / ".claude"
+        return [str(c / d) for d in ("hooks", "bin", "agents", "skills", "commands", "local/hooks")] + [str(c / f) for f in ("settings.json", "CLAUDE.md", "agent-rules.md")]
+
+
+def ww_watch(data: dict, roots: list[str] | None = None) -> tuple[dict, list[str]]:
+    """({path: [size, mtime_ns]}, roots snapshotted). A root over the file or time cap is skipped (`watch-cap`, once per root)."""
+    files: dict[str, list] = {}
+    done: list[str] = []
+    for root in watch_roots() if roots is None else roots:
+        t0, got, over = time.monotonic(), {}, False
+        if os.path.isfile(root):
+            walk = [(os.path.dirname(root), [], [os.path.basename(root)])]
+        else:
+            walk = os.walk(root)
+        for d, dirs, names in walk:
+            dirs[:] = [x for x in dirs if x not in WATCH_SKIP]
+            for n in names:
+                try:
+                    st = os.stat(os.path.join(d, n))
+                    got[os.path.join(d, n)] = [st.st_size, st.st_mtime_ns]
+                except OSError:
+                    continue
+            if len(got) > WATCH_FILE_CAP or (time.monotonic() - t0) * 1000 > WATCH_MS_CAP:
+                over = True
+                break
+        if over:
+            ta_once("watch-cap-" + root) and ta_log(data, "watch-cap", root=root, files=len(got))
+            continue
+        if os.path.exists(root):
+            files.update(got)
+            done.append(root)
+    return files, done
+
+
+def ww_finish(snap: Path) -> None:
+    """Diff a pre-command snapshot against the repo now, log the code/UI paths changed under the command's own tool_use_id, delete it."""
+    try:
+        old = json.loads(snap.read_text())
+        snap.unlink()
+    except (OSError, ValueError):
+        return
+    meta = old.get("meta") if isinstance(old, dict) else None
+    if not meta:
+        return
+    changed: list[str] = []
+    for o in old["repos"]:
+        n = ww_snapshot(o["top"])
+        names = {p for p in set(o["files"]) | set(n["files"]) if o["files"].get(p, "absent") != n["files"].get(p, "absent")}
+        if o["head"] != n["head"] and o["head"] and n["head"]:
+            names |= set((ww_git(o["top"], "diff", "--name-only", o["head"], n["head"]) or b"").decode().splitlines())
+        changed += [os.path.join(o["top"], p) for p in sorted(names)]
+    ow = old.get("watch") or {}
+    if old.get("watch_roots"):
+        nw, _ = ww_watch({"session_id": meta["session"], "cwd": meta.get("cwd", "")}, old["watch_roots"])
+        changed += sorted(p for p in set(ow) | set(nw) if ow.get(p, "absent") != nw.get(p, "absent"))
+    paths = list(dict.fromkeys(p for p in changed if is_code(p, meta.get("cwd", ""))))
+    f = ta_marker(f"writes-{meta['session']}.jsonl")
+    f.parent.mkdir(parents=True, exist_ok=True)
+    with open(f, "a") as fh:
+        fh.write(json.dumps({"ts": time.time(), "tool_use_id": meta["tool_use_id"], "agent": meta.get("agent") or "main",
+                             "agent_type": meta.get("agent_type") or "main", "paths": paths,
+                             "repos": [o["top"] for o in old["repos"]] + list(old.get("watch_roots") or [])}) + "\n")
+
+
+def ww_expire(data: dict) -> None:
+    """Drop any snapshot older than 6h, from any session (`snap-expired`, once per file)."""
+    d = ta_marker("snap-x").parent
+    for f in sorted(d.glob("snap-*")) if d.is_dir() else []:
+        try:
+            if time.time() - f.stat().st_mtime > SNAP_TTL:
+                f.unlink()
+                ta_log(data, "snap-expired", name=f.name)
+        except OSError:
+            continue
+
+
+def ww_recover(data: dict, agent: str) -> None:
+    """An agent has stopped ("main" at the main Stop, an agent id at its SubagentStop): finish the snapshots it left behind
+    (an interrupt or crash; a failed command fires PostToolUseFailure). Only that agent's own, never a still-running sibling's."""
+    d = ta_marker("snap-x").parent
+    mine = f"snap-{re.sub(r'[^\w.-]', '_', data.get('session_id') or '')}-"
+    for f in sorted(d.glob(mine + "*")) if d.is_dir() and data.get("session_id") else []:
+        try:
+            if (json.loads(f.read_text()).get("meta") or {}).get("agent") == agent:
+                ww_finish(f)
+        except (OSError, ValueError, AttributeError):
+            continue
 
 
 def ta_run(fn, data: dict) -> int:

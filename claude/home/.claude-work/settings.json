@@ -3,7 +3,9 @@
   "env": {
     "CPP_GATE": "off",
     "DELEGATED_FLOW": "on",
-    "CLAUDE_CODE_TMUX_TRUECOLOR": "1"
+    "CLAUDE_CODE_TMUX_TRUECOLOR": "1",
+    "DISABLE_ERROR_REPORTING": "1",
+    "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY": "1"
   },
   "permissions": {
     "allow": [
@@ -83,6 +85,11 @@
             "type": "command",
             "command": "$HOME/.claude/hooks/stop-handback-guard.py",
             "timeout": 5
+          },
+          {
+            "type": "command",
+            "command": "$HOME/.claude/bin/cdp-tab-sweep --quiet >/dev/null 2>&1 &",
+            "timeout": 5
           }
         ]
       }
@@ -146,6 +153,17 @@
           {
             "type": "command",
             "command": "$HOME/.claude/hooks/stamp-app-launch.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$HOME/.claude/bin/cdp-tab-sweep --quiet >/dev/null 2>&1 &",
             "timeout": 5
           }
         ]

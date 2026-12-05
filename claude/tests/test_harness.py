@@ -313,7 +313,7 @@ check("guard: FAIL then SendMessage passes", guard_blocks(ta_tr("g-resume", IMPL
 f3 = ta_tr("g-3", IMPL + VER(1) + [FAILN(1, "alpha"), a_send("s1", "impl1"), *VER(2), FAILN(2, "beta"), a_send("s2", "impl1"), *VER(3), FAILN(3, "gamma")])
 check("guard: third-attempt FAIL passes and logs exhausted", (guard_blocks(f3)[1], [e["attempt"] for e in ta_events() if e["event"] == "exhausted"]), (None, [3]))
 check("guard: exhausted logged once", (guard_blocks(f3)[1], len([e for e in ta_events() if e["event"] == "exhausted"])), (None, 1))
-check("guard: Retry skipped passes", guard_blocks(ta_tr("g-skip", [a_agent("ur", "implementer", "x"), agent_res("ur", "implR"), notif("implR", "b\nSTATUS: done", "queue"), *VER(1, "implR"), FAILN(1)]), last_assistant_message="Retry skipped: spec wrong")[1], None)
+check("guard: Retry skipped passes", guard_blocks(ta_tr("g-skip", [a_agent("ur", "implementer", "x"), agent_res("ur", "implR"), notif("implR", "b\nSTATUS: done", "queue"), *VER(1, "implR"), FAILN(1)]), last_assistant_message="Retry skipped: spec wrong. test_x failed at line 12")[1], None)
 _z = [a_agent("uz", "implementer", "build it"), agent_res("uz", "implZ"), notif("implZ", "built\nSTATUS: done", "queue"),
       a_agent("vz1", "verifier", "Retry-target: implZ"), agent_res("vz1", "verZ1"), notif("verZ1", "VERDICT: FAIL\nFAILURE: edge"),
       a_send("sz", "implZ"), notif("implZ", "fixed\nSTATUS: done", "queue"),
@@ -326,12 +326,12 @@ check("guard: stop_hook_active passes", guard_blocks(f, stop_hook_active=True)[1
 check("guard: subagent input passes", (guard_blocks(f, agent_id="a1")[1], guard_blocks(f, agent_type="implementer")[1]), (None, None))
 fn = ta_tr("g-nover", IMPL)
 check("guard: done with no verifier blocks", "no independent check" in (guard_blocks(fn)[1] or ""), True)
-check("guard: Verify skipped passes", guard_blocks(fn, last_assistant_message="Verify skipped: docs only")[1], None)
+check("guard: Verify skipped does NOT stop the block (no waiver)", "no independent check" in (guard_blocks(fn, last_assistant_message="Verify skipped: docs only")[1] or ""), True)
 RESUMED = IMPL + VER(1) + [FAILN(1), a_send("s1", "impl1"), notif("impl1", "fixed\nSTATUS: done", "queue")]
 rw = guard_blocks(ta_tr("g-resumed", RESUMED))[1] or ""
 check("guard: done after FAIL+SendMessage with no new verifier blocks", ("finished attempt 2 after a failed check" in rw, "`Retry-target: impl1`" in rw), (True, True))
 check("guard: that block logs verify-missing once per attempt", (guard_blocks(ta_tr("g-resumed", RESUMED))[0].returncode, len([e for e in ta_events() if e["event"] == "verify-missing" and e.get("attempt") == 2])), (0, 1))
-check("guard: resumed-done Verify skipped passes", guard_blocks(ta_tr("g-resumed", RESUMED), last_assistant_message="Verify skipped: x")[1], None)
+check("guard: resumed-done Verify skipped does NOT stop the block", "finished attempt 2" in (guard_blocks(ta_tr("g-resumed", RESUMED), last_assistant_message="Verify skipped: x")[1] or ""), True)
 check("guard: resumed-done with a new verifier (running or passed) passes", (guard_blocks(ta_tr("g-resumed2", RESUMED + VER(2)))[1], guard_blocks(ta_tr("g-resumed3", RESUMED + VER(2) + [notif("ver2", "VERDICT: PASS\nok")]))[1]), (None, None))
 IMPQ = [a_agent("uq", "implementer", "build it"), agent_res("uq", "implQ"), notif("implQ", "built\nSTATUS: done", "queue")]
 # generalized verify-missing + persisted skips
@@ -339,11 +339,10 @@ PASSED = IMPQ + VER(1, "implQ") + [notif("ver1", "VERDICT: PASS\nok"), a_send("s
 check("guard: done after PASS+resume with no new verifier blocks", "finished attempt 1 after an earlier check" in (guard_blocks(ta_tr("g-p2", PASSED))[1] or ""), True)
 fv = ta_tr("g-skipv", IMPQ)
 guard_blocks(fv, last_assistant_message="Verify skipped: docs only")
-check("persist: Verify skipped, next plain stop passes", guard_blocks(fv)[1], None)
-fv2 = ta_tr("g-skipv", PASSED)
-check("persist: a NEW report after the skip still raises (no FAIL, so still attempt 1 under real-retry counting)", "after an earlier check" in (guard_blocks(fv2)[1] or ""), True)
+check("persist: Verify skipped is not remembered, next plain stop still blocks; second consecutive stop passes",
+      ("no independent check" in (guard_blocks(fv)[1] or ""), guard_blocks(fv, stop_hook_active=True)[1]), (True, None))
 fr1 = ta_tr("g-skipr", IMPQ + VER(1, "implQ") + [FAILN(1, "alpha")])
-guard_blocks(fr1, last_assistant_message="Retry skipped: spec wrong")
+guard_blocks(fr1, last_assistant_message="Retry skipped: spec wrong (alpha)")
 check("persist: Retry skipped, next plain stop passes", guard_blocks(fr1)[1], None)
 fr2 = ta_tr("g-skipr", IMPQ + VER(1, "implQ") + [FAILN(1, "alpha"), a_send("sq1", "implQ"), *VER(2, "implQ"), FAILN(2, "beta")])
 check("persist: a NEW FAIL after the skip still raises", "attempt 2 of 3" in (guard_blocks(fr2)[1] or ""), True)
@@ -454,14 +453,296 @@ check("nudge: hand-back ending STATUS: done is not nudged", hb_stop("a", "built\
 check("nudge: hand-back ending STATUS: not-done is nudged", "Not quite right" in (hb_stop("b", "stuck\nSTATUS: not-done", "impl-hb2").stdout or ""), True)
 check("nudge: hand-back with no STATUS is nudged", bool(hb_stop("c", "no status", "impl-hb3").stdout.strip()), True)
 
+# main-session code/UI edits and the pseudo-target `main`
+ED = lambda path: {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "ed" + path, "name": "Edit", "input": {"file_path": path, "old_string": "a", "new_string": "b"}}]}}
+WR = lambda path: {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "wr" + path, "name": "Write", "input": {"file_path": path, "content": "x"}}]}}
+BS = lambda cmd: {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "bs" + cmd[:9], "name": "Bash", "input": {"command": cmd}}]}}
+VM = lambda n: [a_agent(f"vm{n}", "verifier", "Retry-target: main"), agent_res(f"vm{n}", f"verM{n}")]
+FM = lambda n, line="boom": hb(f"verM{n}", f"VERDICT: FAIL\nFAILURE: {line}")
+PM = lambda n: hb(f"verM{n}", "VERDICT: PASS\nok")
+mg = lambda name, entries, **kw: guard_blocks(ta_tr(name, entries), **kw)[1]
+why = mg("m-1", [ED("/work/app/main.py"), WR("/work/app/b.py")]) or ""
+check("main: Edit/Write of code with no check blocks, names paths and Retry-target: main",
+      ("/work/app/main.py" in why, "/work/app/b.py" in why, "`Retry-target: main`" in why, "UI files" in why), (True, True, True, False))
+check("main: UI file adds the rendered-result requirement", "screenshot at desktop and 390px width" in (mg("m-2", [WR("/work/app/index.html")]) or ""), True)
+check("main: docs, memory, plans, scratchpad, tmp and CLAUDE.md edits do not trigger",
+      mg("m-3", [ED("/w/README.md"), ED("/Users/x/.claude/plans/p.md"), ED("/Users/x/.claude/projects/-p/memory/n.md"), WR("/Users/x/.claude/projects/-p/memory/n.json"),
+                 WR("/tmp/claude-501/s/scratchpad/t.py"), WR("/private/var/folders/ab/T/tmp.AbCd1234/x.py"), WR("/w/notes.txt")]), None)
+check("main: sed -i on a .py triggers", "x.py" in (mg("m-4", [BS("cd /w && sed -i '' 's/a/b/' x.py")]) or ""), True)
+check("main: echo > /dev/null, sed -n, redirect to tmp do not trigger", mg("m-5", [BS("echo x > /dev/null"), BS("sed -n '1,3p' a.py"), BS("ls 2>&1 | head > /dev/null"), BS("cat <<'EOF' > /tmp/claude-501/scratchpad/h.py\nx > 3\nEOF")]), None)
+check("main: a redirect through a VAR assigned to a tmp dir is resolved and ignored; an unknown $VAR counts", (mg("m-5b", [BS("S=/private/tmp/x/scratchpad; echo hi > $S/a.py")]), "$UNK/a.py" in (mg("m-5c", [BS("echo hi > $UNK/a.py")]) or "")), (None, True))
+check("main: unknown Bash write (git apply) fails closed", "?" in (mg("m-6", [BS("git apply fix.diff")]) or ""), True)
+check("main: a verifier launched after the edit (running) is quiet", mg("m-7", [ED("/w/a.py"), *VM(1)]), None)
+check("main: PASS after the edit passes", mg("m-8", [ED("/w/a.py"), *VM(2), *PM(2)]), None)
+check("main: edit after the check was launched blocks again", "no independent check" in (mg("m-9", [ED("/w/a.py"), *VM(3), *PM(3), ED("/w/b.py")]) or ""), True)
+check("main: FAIL with no edit after blocks (attempt 1 of 3)", (lambda w: ("Verifier failed your own change (attempt 1 of 3): boom" in w, "Retry-target: main" in w))(mg("m-10", [ED("/w/a.py"), *VM(4), *FM(4)]) or ""), (True, True))
+check("main: FAIL, then a main edit, then a main PASS passes", mg("m-11", [ED("/w/a.py"), *VM(5), *FM(5), ED("/w/a.py"), *VM(6), *PM(6)]), None)
+check("main: FAIL then an edit with no new check blocks as unverified", "no independent check" in (mg("m-12", [ED("/w/a.py"), *VM(7), *FM(7), ED("/w/a.py")]) or ""), True)
+check("main: same FAILURE twice says stop retrying, once", (lambda e, a, b: ("Same failure as attempt 1 for your own change" in (a or ""), b))(0, mg("m-13", [ED("/w/a.py"), *VM(8), *FM(8, "x line 3"), ED("/w/a.py"), *VM(9), *FM(9, "x line 9")]),
+      mg("m-13", [ED("/w/a.py"), *VM(8), *FM(8, "x line 3"), ED("/w/a.py"), *VM(9), *FM(9, "x line 9")])), (True, None))
+check("main: third FAIL is exhausted, no block", mg("m-14", [ED("/w/a.py"), *VM(10), *FM(10, "p"), ED("/w/a.py"), *VM(11), *FM(11, "q"), ED("/w/a.py"), *VM(12), *FM(12, "r")]), None)
+check("main: CANT-RUN never blocks", mg("m-15", [ED("/w/a.py"), *VM(13), *hb("verM13", "VERDICT: CANT-RUN\nFAILURE: no db")]), None)
+fmr = [ED("/w/a.py"), *VM(14), *FM(14, "zzz")]
+check("main: Retry skipped passes", mg("m-16", fmr, last_assistant_message="Retry skipped: spec is wrong, not the code\nbye zzz"), None)
+check("main: Retry skipped logs reason once", [(e["agent"], e["reason"]) for e in ta_events() if e["event"] == "retry-skipped" and e["agent"] == "main"], [("main", "spec is wrong, not the code bye zzz")])
+mg("m-16", fmr, last_assistant_message="Retry skipped: again")
+check("main: retry-skipped not logged twice", len([e for e in ta_events() if e["event"] == "retry-skipped" and e["agent"] == "main"]), 1)
+check("main: Verify skipped does not waive main-unverified", "no independent check" in (mg("m-17", [ED("/w/zz.py")], last_assistant_message="Verify skipped: tiny") or ""), True)
+check("main: main-unverified and main verdicts are logged", ({e["event"] for e in ta_events() if e.get("agent") == "main"} >= {"main-unverified", "verify-fail", "verify-pass", "cant-run"}), True)
+
+# interpreter writes and relative paths
+PYW = "python3 -I - <<'X'\nimport json\np='/w/cfg/settings.json'\nd=json.load(open(p))\njson.dump(d,open(p,'w'))\nX"
+check("interp: python heredoc json.dump to a literal path counts, with that path", "/w/cfg/settings.json" in (mg("i-1", [BS(PYW)]) or ""), True)
+check("interp: read-only python -c json.load does not count", mg("i-2", [BS("python3 -I -c \"import json;print(json.load(open('/w/cfg/settings.json')))\"")]), None)
+check("interp: json.dump to a scratchpad path does not count", mg("i-3", [BS("python3 - <<'X'\nimport json\njson.dump({}, open('/tmp/claude-501/s/scratchpad/x.json','w'))\nX")]), None)
+check("interp: write with no visible path is unknown (?)", "?" in (mg("i-4", [BS("python3 - <<'X'\nfrom pathlib import Path\nPath(sys.argv[1]).write_text('x')\nX")]) or ""), True)
+check("interp: sys.argv path on the command line is used", "/w/out.py" in (mg("i-5", [BS("python3 - /w/out.py <<'X'\nopen(sys.argv[1],'w').write('x')\nX")]) or ""), True)
+check("interp: node writeFileSync counts, node console.log does not", ("a.js" in (mg("i-6", [BS("node -e \"require('fs').writeFileSync('a.js','x')\"")]) or ""), mg("i-7", [BS("node -e \"console.log(1)\"")])), (True, None))
+check("interp: a doc written by python is ignored", mg("i-8", [BS("python3 - <<'X'\nopen('/w/NOTES.md','w').write('x')\nX")]), None)
+check("interp: the -c body is never taken for a path; $HOME resolves", (mg("i-9", [BS("python3 -c \"import json;open('/w/a/b.json','w')\"")]) or "").count("import"), 0)
+CWDED = lambda e, cwd: {**e, "cwd": cwd}
+check("relative: Edit/sed -i resolve against the entry's cwd and dedupe with the absolute path",
+      (lambda w: (w.count("/w/proj/test_harness.py"), "(+" in w))(mg("r-1", [CWDED(BS("sed -i s/a/b/ test_harness.py"), "/w/proj"), CWDED(ED("/w/proj/test_harness.py"), "/w/proj")]) or ""), (1, False))
+check("relative: an earlier cd <abs> in the same command wins over the cwd", "/w/other/x.py" in (mg("r-2", [CWDED(BS("cd /w/other && sed -i s/a/b/ x.py"), "/w/proj")]) or ""), True)
+check("relative: a relative doc/scratch path stays excluded after resolving", mg("r-3", [CWDED(BS("echo x > notes.md"), "/w/proj"), CWDED(BS("echo x > out.py"), "/tmp/claude-501/scratchpad")]), None)
+
+# observed-change detection: parser fallbacks, read-only allowlist, exclusions, write-watch.py
+W = lambda c, cwd="/w": ss.tool_writes("Bash", {"command": c}, cwd)
+for cmd, want in [("cp a.py b.py", "/w/b.py"), ("mv a.py b.py", "/w/a.py"), ("sh -c 'echo x > lib.py'", "/w/lib.py"), ("git checkout -- a.py", "/w/a.py"), ("git restore a.py", "/w/a.py"),
+                  ("git stash pop", "?"), ("git merge x", "?"), ("git pull", "?"), ("git reset --hard", "?"), ("git rebase main", "?"), ("git checkout main", "?"), ("curl -o f.js http://x", "/w/f.js"),
+                  ("wget -O g.js http://x", "/w/g.js"), ("touch t.py", "/w/t.py"), ("rm r.py", "/w/r.py"), ("black a.py", "/w/a.py"), ("prettier --write x.css", "/w/x.css"),
+                  ("bash fix.sh", "?"), ("ruff format x.py", "/w/x.py"), ("dd if=a of=out.bin", "/w/out.bin"), ("gofmt -w m.go", "/w/m.go"), ("clang-format -i k.c", "/w/k.c"),
+                  ("ln -s a.py link.py", "/w/link.py"), ("install -m 755 a.sh /w/bin/a.sh", "/w/bin/a.sh"), ("sudo rm -f z.py", "/w/z.py")]:
+    check(f"parser: `{cmd}` is a write", want in W(cmd), True)
+for cmd in ["git status", "git log -3", "git branch", "prettier --check x.css", "ruff check .", "black --check a.py", "gofmt a.go", "curl http://x", "grep rm file.py", "git checkout -b feature", "git stash list"]:
+    check(f"parser: `{cmd}` is not a write", W(cmd), [])
+for cmd, want in [("cat a | grep b; git diff | wc -l", True), ("ls -la && pwd", True), ("echo hi > /dev/null", True), ("find . -name '*.py'", True), ("[ -f a.py ] && echo yes", True),
+                  ("echo hi > out.txt", False), ("find . -name x -delete", False), ("find . -exec rm {} ;", False), ("cat a | tee b", False), ("git commit -m x", False), ("cp a b", False),
+                  ("echo $(rm a)", False), ("ls `touch x`", False), ("python3 -c 'print(1)'", False), ("cd /w && grep -rn x . | head", True)]:
+    check(f"read-only: `{cmd}` -> {want}", ss.is_read_only(cmd), want)
+check("exclusions: SKILL.md and files under skills/hooks dirs count, README.md and plain .txt do not",
+      (ss.is_code("/p/SKILL.md"), ss.is_code("/p/CLAUDE.md"), ss.is_code("/p/skills/x/notes.md"), ss.is_code("/p/hooks/n.txt"), ss.is_code("/p/README.md"), ss.is_code("/p/n.txt")), (True, True, True, True, False, False))
+check("exclusions: temp dirs are excluded unless the cwd lives in temp; scratchpad, memory, plans, /dev/null never count",
+      (ss.is_code("/tmp/proj/lib.py"), ss.is_code("/private/var/folders/ab/T/proj/lib.py"), ss.is_code("/tmp/proj/lib.py", "/work"), ss.is_code("/tmp/proj/lib.py", "/tmp/proj"),
+       ss.is_code("/private/var/folders/ab/T/proj/lib.py", "/var/folders/ab/T/proj"), ss.is_code("/tmp/c/scratchpad/lib.py", "/tmp/c"), ss.is_code("/dev/null"),
+       ss.is_code("/Users/x/.claude/projects/-p/memory/a.py"), ss.is_code("/Users/x/.claude/plans/a.py")), (False, False, False, True, True, False, False, False, False))
+check("exclusions: $TMPDIR writes are quiet from a normal cwd and count when the cwd is a TMPDIR project",
+      (W("echo x > $TMPDIR/a.py", "/proj"), W("echo x > ${TMPDIR}/a.py", "/proj"), W("echo x > $TMPDIR/a.py", "/var/folders/ab/T/proj")), ([], [], ["$TMPDIR/a.py"]))
+check("exclusions: mktemp-style dirs are excluded unless the session cwd is inside them",
+      (ss.is_code("/var/folders/ab/T/tmp.AbCd1234/lib.py"), ss.is_code("/var/folders/ab/T/tmp.AbCd1234/lib.py", "/var/folders/ab/T/tmp.AbCd1234/sub"), ss.is_code("/tmp/tmp.XyZ12345/lib.py", "/work")), (False, True, False))
+check("exclusions: guard counts a TMPDIR project when the entry cwd is inside it", "lib.py" in (mg("x-1", [CWDED(WR("/var/folders/ab/T/tmp.AbCd1234/lib.py"), "/var/folders/ab/T/tmp.AbCd1234")]) or ""), True)
+check("exclusions: guard ignores it when the cwd is elsewhere", mg("x-2", [CWDED(WR("/var/folders/ab/T/tmp.AbCd1234/lib.py"), "/work")]), None)
+
+# write-watch.py end to end on a throwaway git repo
+repo = tmp / "wwrepo"
+repo.mkdir()
+G = lambda *a, cwd=None: subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", *a], cwd=cwd or repo, capture_output=True, text=True)
+G("init", "-q")
+(repo / "f.py").write_text("a\n")
+(repo / "README.md").write_text("r\n")
+(repo / "s.py").write_text("open('out.py', 'w').write('x')\n")
+(repo / "fmt.py").write_text("open('f.py', 'a').write('# formatted\\n')\n")
+G("add", "."); G("commit", "-qm", "init")
+ww_n = [0]
+ta.mkdir(parents=True, exist_ok=True)
+(ta / "write-watch-roots").write_text("/nonexistent-watch-root\n")  # no watched non-git roots unless a test names some
+
+
+def ww(cmd, cwd=None, agent=None, kind=None, session="wws"):
+    """Pre hook, run the command for real, Post hook; return the observed paths (None when no event was written)."""
+    ww_n[0] += 1
+    base = {"session_id": session, "tool_name": "Bash", "tool_input": {"command": cmd}, "tool_use_id": f"tu{ww_n[0]}", "cwd": str(cwd or repo),
+            **({"agent_id": agent, "agent_type": kind} if agent else {})}
+    ta_hook("write-watch.py", {**base, "hook_event_name": "PreToolUse"})
+    subprocess.run(cmd, shell=True, cwd=cwd or repo, capture_output=True)
+    r = ta_hook("write-watch.py", {**base, "hook_event_name": "PostToolUse"})
+    f = ta / "state/try-again" / f"writes-{session}.jsonl"
+    evs = [json.loads(x) for x in f.read_text().splitlines() if f'"tu{ww_n[0]}"' in x] if f.exists() else []
+    return (evs[-1]["paths"], evs[-1]["agent"]) if evs else None
+
+
+R = str(repo.resolve())  # git reports real paths (/private/var on macOS)
+check("write-watch: cp is observed", ww("cp f.py g.py"), ([R + "/g.py"], "main"))
+check("write-watch: a script that writes is observed (only the new file)", ww("python3 s.py"), ([R + "/out.py"], "main"))
+check("write-watch: a formatter-like script rewriting a tracked file is observed", ww("python3 fmt.py"), ([R + "/f.py"], "main"))
+check("write-watch: git checkout -- f.py (change leaves git status) is observed", ww("git checkout -- f.py"), ([R + "/f.py"], "main"))
+check("write-watch: a commit moves HEAD and lists the committed files", ww("git add -A && git -c user.email=t@t -c user.name=t commit -qm more"), lambda r: r and R + "/g.py" in r[0] and R + "/out.py" in r[0])
+check("write-watch: docs are not code, SKILL.md is", ww("echo x >> README.md; echo y > SKILL.md"), ([R + "/SKILL.md"], "main"))
+check("write-watch: a read-only command writes no event", ww("cat f.py | grep a; git status"), None)
+check("write-watch: a command that changes nothing writes an empty event", ww("python3 -c pass"), ([], "main"))
+plain = tmp / "plain"
+plain.mkdir()
+check("write-watch: not a git repo, nothing", ww("touch z.py", cwd=plain), None)
+check("write-watch: subagent events carry agent id and type", ww("touch sub.py", agent="agX", kind="general-purpose"), ([R + "/sub.py"], "agX"))
+mk = tmp / "tmp.AbCd1234"
+mk.mkdir()
+G("init", "-q", cwd=mk); (mk / "a.py").write_text("1\n"); G("add", ".", cwd=mk); G("commit", "-qm", "i", cwd=mk)
+check("write-watch: a TMPDIR (mktemp-style) project counts when the cwd is inside it", ww("cp a.py b.py", cwd=mk), ([str(mk.resolve()) + "/b.py"], "main"))
+check("write-watch: bad stdin fails open and loud", (lambda r: (r.returncode, r.stdout, r.stderr.startswith("try-again hook error:")))(subprocess.run([str(H / "write-watch.py")], input="{nope", capture_output=True, text=True, env=ta_env)), (0, "", True))
+# orphan snapshots: recovered only by their own agent's stop; PostToolUseFailure; expiry
+def ww_pre(cmd, tid, session, cwd=None, agent=None, kind="general-purpose"):
+    base = {"session_id": session, "tool_name": "Bash", "tool_input": {"command": cmd}, "tool_use_id": tid, "cwd": str(cwd or repo), **({"agent_id": agent, "agent_type": kind} if agent else {})}
+    ta_hook("write-watch.py", {**base, "hook_event_name": "PreToolUse"})
+    return base
+
+
+def ww_events(session):
+    f = ta / "state/try-again" / f"writes-{session}.jsonl"
+    return [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
+
+
+def snap_path(session, tid):
+    return ta / "state/try-again" / f"snap-{session}-{tid}"
+
+
+def age(session, tid, secs):
+    t = time.time() - secs
+    os.utime(snap_path(session, tid), (t, t))
+
+
+ww_pre("cp f.py h1.py; sleep 120", "longA", "wsf")
+subprocess.run("cp f.py h1.py", shell=True, cwd=repo)
+age("wsf", "longA", 60)
+ww_pre("cp f.py h1b.py", "sibB", "wsf")  # a sibling's Pre, a minute into the long command
+ta_hook("write-watch.py", {"session_id": "wsf", "tool_name": "Bash", "tool_input": {"command": "ls"}, "tool_use_id": "sibC", "cwd": str(repo), "hook_event_name": "PostToolUse"})
+check("orphan: a long command (no Post for 60s) is not finished by a sibling's Pre or Post", (snap_path("wsf", "longA").exists(), ww_events("wsf")), (True, []))
+b2 = ww_pre("cp f.py h2.py; exit 1", "failC", "wsf2")
+subprocess.run("cp f.py h2.py", shell=True, cwd=repo)
+ta_hook("write-watch.py", {**b2, "hook_event_name": "PostToolUseFailure"})
+check("PostToolUseFailure is handled like PostToolUse", ([(e["tool_use_id"], e["paths"]) for e in ww_events("wsf2")], snap_path("wsf2", "failC").exists()), ([("failC", [R + "/h2.py"])], False))
+ww_pre("cp f.py h3.py", "oldD", "wsold")
+age("wsold", "oldD", 7 * 3600)
+ta_hook("write-watch.py", {"session_id": "other", "tool_name": "Bash", "tool_input": {"command": "ls > /dev/null"}, "tool_use_id": "zz", "cwd": str(repo), "hook_event_name": "PreToolUse"})
+check("orphan: a snapshot older than 6h (any session) is removed on Pre and logged once", (snap_path("wsold", "oldD").exists(), ww_events("wsold"), len([e for e in ta_events() if e["event"] == "snap-expired"])), (False, [], 1))
+ww_pre("cp f.py h4.py; exit 1", "mainE", "wsstop")
+ww_pre("cp f.py h6.py", "subG", "wsstop", agent="agG")
+subprocess.run("cp f.py h4.py", shell=True, cwd=repo)
+fstop = ta_tr("wsstop", [a_agent("ue", "general-purpose", "x")])
+guard_blocks(fstop, session_id="wsstop")
+check("orphan: main Stop finishes main's snapshot and leaves a running subagent's alone",
+      ([(e["tool_use_id"], e["paths"]) for e in ww_events("wsstop")], snap_path("wsstop", "mainE").exists(), snap_path("wsstop", "subG").exists()), ([("mainE", [R + "/h4.py"])], False, True))
+ww_pre("cp f.py h7.py", "subH", "wsstop", agent="agH")
+ta_hook("write-watch.py", {"hook_event_name": "SubagentStop", "session_id": "wsstop", "agent_id": "agG", "agent_type": "general-purpose", "cwd": str(repo)})
+check("orphan: SubagentStop finishes only its own agent's snapshot",
+      ([(e["tool_use_id"], e["agent"]) for e in ww_events("wsstop")], snap_path("wsstop", "subG").exists(), snap_path("wsstop", "subH").exists()), ([("mainE", "main"), ("subG", "agG")], False, True))
+check("orphan: Stop of a subagent runs no recovery", (ta_hook("retry-guard.py", {"session_id": "wsstop", "agent_id": "agH", "cwd": "/x", "transcript_path": str(fstop)}).returncode, snap_path("wsstop", "subH").exists()), (0, True))
+
+ev_home = ta / "state/try-again"
+# `~` and $HOME normalize to one path; observed paths replace the parser's inside a covered repo, parser kept elsewhere
+check("tilde: ~/ and $HOME/ writes expand to the same absolute path", (W("cp a ~/.claude/settings.json"), W("cp a $HOME/.claude/settings.json")), ([str(Path.home()) + "/.claude/settings.json"],) * 2)
+check("tilde: the same file via ~ and absolute shows once in the block", (mg("t-1", [BS("cp a ~/proj/x.py"), ED(str(Path.home()) + "/proj/x.py")]) or "").count("/proj/x.py"), 1)
+INTERPS = "python3 - <<'X'\nimport json\nL = ['%s/hooks/write-watch.py']\nopen('/w/other/out.json', 'w').write(json.dumps(L))\nX" % repo.resolve()
+(ev_home / "writes-fp1.jsonl").write_text(json.dumps({"ts": 1, "tool_use_id": "tuFp", "agent": "main", "agent_type": "main", "paths": [], "repos": [str(repo.resolve())]}) + "\n")
+BSFP = {"type": "assistant", "cwd": "/w", "message": {"content": [{"type": "tool_use", "id": "tuFp", "name": "Bash", "input": {"command": INTERPS}}]}}
+wfp = mg("fp1", [BSFP]) or ""
+check("interp: a quoted path used only as a value is not a write target", (str(repo.resolve()) + "/hooks" in wfp, "/w/other/out.json" in wfp), (False, True))
+SETT = "python3 -I - <<'EOF'\nimport json\np='/Users/x/.claude/settings.json'\nd=json.load(open(p))\nd['hooks']['y'] = ['$HOME/.claude/hooks/write-watch.py']\njson.dump(d,open(p,'w'))\nEOF"
+check("interp: the settings heredoc flags only settings.json, not the hook path in a string", W(SETT), ["/Users/x/.claude/settings.json"])
+check("interp: open('/x/hooks/a.py','w') is flagged next to a string-only path", W("python3 - <<'X'\nL=['/x/hooks/b.py']\nopen('/x/hooks/a.py','w').write('x')\nX"), ["/x/hooks/a.py"])
+check("interp: p='/x/a.py'; open(p,'w') resolves the assignment", W("python3 - <<'X'\np='/x/a.py'\nopen(p,'w').write('x')\nX"), ["/x/a.py"])
+check("interp: Path('/x/a.py').write_text and shutil.copy destination", (W("python3 - <<'X'\nfrom pathlib import Path\nPath('/x/a.py').write_text('x')\nX"), W("python3 - <<'X'\nimport shutil\nshutil.copy('/x/src.py','/x/dst.py')\nX")), (["/x/a.py"], ["/x/dst.py"]))
+check("interp: q = Path('/x/q.py'); q.write_text resolves; an f-string target is unknown", (W("python3 - <<'X'\nfrom pathlib import Path\nq = Path('/x/q.py')\nq.write_text('x')\nX"), W("python3 - <<'X'\nopen(f'/x/{n}.py','w')\nX")), (["/x/q.py"], ["?"]))
+ev_fp = {"ts": 1, "tool_use_id": "tuFq", "agent": "main", "agent_type": "main", "paths": [], "repos": [str(repo.resolve())]}
+BSFQ = {"type": "assistant", "cwd": str(repo), "message": {"content": [{"type": "tool_use", "id": "tuFq", "name": "Bash", "input": {"command": "python3 - <<'X'\nopen('%s/x.py','w').write('x')\nopen('/w/other/y.json','w').write('x')\nX" % repo.resolve()}}]}}
+(ev_home / "writes-fq1.jsonl").write_text(json.dumps(ev_fp) + "\n")
+wq1, wq2 = mg("fq1", [BSFQ]) or "", mg("fq2", [BSFQ]) or ""
+check("observed: replaces the parser's repo path (nothing changed) and keeps the non-repo one", (str(repo.resolve()) + "/x.py" in wq1, "/w/other/y.json" in wq1), (False, True))
+check("observed: without an event both parser paths count", (str(repo.resolve()) + "/x.py" in wq2, "/w/other/y.json" in wq2), (True, True))
+
+# fail closed in interpreter bodies; watched non-git roots
+for cmd in ["python3 -c \"import pathlib;p='a.py';pathlib.Path(p).open('w').write('x')\"", "python3 -c \"from pathlib import Path;Path('a.py').touch()\"", "python3 -c \"import os;os.system('echo x > a.py')\"",
+            "python3 -c \"import subprocess;subprocess.run('echo x > a.py', shell=True)\"", "python3 -c \"import os;fd=os.open('a.py', os.O_WRONLY|os.O_CREAT);os.write(fd, b'x')\"",
+            "python3 -c \"m='w';open('a.py', m).write('x')\"", "node -e \"require('child_process').execSync('echo x > a.py')\"", "ruby -e 'File.write(\"a.py\", \"x\")'",
+            "python3 -c \"import os;os.popen('echo x > a.py')\"", "python3 -c \"exec(open('s.py').read())\""]:
+    check(f"interp fail-closed: {cmd[:60]} -> ?", "?" in W(cmd), True)
+for cmd in ["python3 -c \"import json;print(json.load(open(p)))\"", "python3 -c \"print(1)\"", "python3 -c \"print(open('a.py', 'r').read())\"", "python3 -c \"from pathlib import Path;print(Path('a').open('rb').read())\"",
+            "python3 -c \"import json,sys;print(json.dumps({'a': 1}))\""]:
+    check(f"interp read-only stays quiet: {cmd[:60]}", W(cmd), [])
+(ev_home / "writes-fc1.jsonl").write_text(json.dumps({"ts": 1, "tool_use_id": "tuFc", "agent": "main", "agent_type": "main", "paths": ["/w/zz.py"], "repos": ["/w"]}) + "\n")
+BSFC = {"type": "assistant", "cwd": "/w", "message": {"content": [{"type": "tool_use", "id": "tuFc", "name": "Bash", "input": {"command": "python3 -c \"import os;os.system('echo x > zz.py')\""}}]}}
+wfc = mg("fc1", [BSFC]) or ""
+check("interp fail-closed: an observed event replaces the ? inside its repo", ("/w/zz.py" in wfc, "?" in wfc), (True, False))
+wroot = tmp / "wroot"
+wroot.mkdir()
+(wroot / "a.py").write_text("x\n")
+(wroot / "s.py").write_text("open('a.py', 'a').write('y')\n")
+(wroot / "node_modules").mkdir()
+(wroot / "node_modules" / "m.js").write_text("1")
+(ta / "write-watch-roots").write_text(str(wroot) + "\n")
+check("watch roots: a script rewriting a file under a watched non-git root is observed", ww("python3 s.py", cwd=wroot, session="wwr"), ([str(wroot.resolve()) + "/a.py"], "main") if False else lambda r: r and r[0] == [str(wroot) + "/a.py"])
+check("watch roots: a read-only command takes no snapshot", ww("cat a.py | grep x", cwd=wroot, session="wwr"), None)
+check("watch roots: node_modules is skipped", ww("echo 2 > node_modules/m.js", cwd=wroot, session="wwr"), lambda r: r and r[0] == [])
+os.environ["TRY_AGAIN_HOME"] = str(ta)
+(ta / "write-watch-roots").write_text(str(wroot) + "\n")
+for i in range(10):
+    (wroot / f"f{i}.py").write_text("1")
+cap0 = ss.WATCH_FILE_CAP
+ss.WATCH_FILE_CAP = 3
+files, roots = ss.ww_watch({"session_id": "cap"})
+ss.ww_watch({"session_id": "cap"})
+ss.WATCH_FILE_CAP = cap0
+del os.environ["TRY_AGAIN_HOME"]
+check("watch roots: a root over the file cap is skipped and `watch-cap` is logged once", (files, roots, len([e for e in ta_events() if e["event"] == "watch-cap"])), ({}, [], 1))
+(ta / "write-watch-roots").write_text("/nonexistent-watch-root\n")
+
+# retry_state merges the events: an unknown write (bash script) is replaced by what was observed
+BSID = {"type": "assistant", "cwd": "/w", "message": {"content": [{"type": "tool_use", "id": "tuObs", "name": "Bash", "input": {"command": "bash fix.sh"}}]}}
+(ev_home / "writes-obs1.jsonl").write_text(json.dumps({"ts": 1, "tool_use_id": "tuObs", "agent": "main", "agent_type": "main", "paths": ["/w/changed.py"]}) + "\n")
+wobs = mg("obs1", [BSID]) or ""
+check("retry_state: an observed write replaces the unknown (?) of its Bash command", ("/w/changed.py" in wobs, "?" in wobs), (True, False))
+(ev_home / "writes-obs2.jsonl").write_text(json.dumps({"ts": 1, "tool_use_id": "tuObs", "agent": "main", "agent_type": "main", "paths": []}) + "\n")
+check("retry_state: observed nothing changed clears the unknown", mg("obs2", [BSID]), None)
+check("retry_state: without an event the unknown still counts", "?" in (mg("obs3", [BSID]) or ""), True)
+(ev_home / "writes-obs4.jsonl").write_text("".join(json.dumps(e) + "\n" for e in [
+    {"ts": 1, "tool_use_id": "t1", "agent": "ver9", "agent_type": "verifier", "paths": ["/w/v.py"]}, {"ts": 1, "tool_use_id": "t2", "agent": "impl9", "agent_type": "implementer", "paths": ["/w/ui.css"]}]))
+check("retry_state: verifier writes are ignored, implementer writes feed its UI note", (mg("obs4", [a_agent("uo", "implementer", "x"), agent_res("uo", "impl9"), *hb("impl9", "ok\nSTATUS: done")]) or "").count("390px"), 1)
+
+# Retry skipped needs the failure quote; a pending resume is not "done with no check"
+FQ = ta_tr("q-1", [a_agent("uq1", "implementer", "x"), agent_res("uq1", "implQQ"), *hb("implQQ", "ok\nSTATUS: done"), a_agent("vq1", "verifier", "Retry-target: implQQ"), agent_res("vq1", "verQQ"), *hb("verQQ", "VERDICT: FAIL\nFAILURE: widget  count is 3, want 4")])
+wq = guard_blocks(FQ, last_assistant_message="Retry skipped: not worth it")[1] or ""
+check("Retry skipped without the FAILURE quote keeps the block and says why", ("ignored" in wq, "widget count is" in wq, "Verifier failed `implQQ`" in wq), (True, True, True))
+check("Retry skipped quoting the failure (whitespace-normalized) waives it", guard_blocks(FQ, last_assistant_message="Retry skipped: spec wrong. Still failing: widget count is 3, want 4")[1], None)
+PEND = [a_agent("up", "implementer", "x"), agent_res("up", "implPP"), *hb("implPP", "ok\nSTATUS: done")]
+check("pending resume: done then SendMessage is running, quiet", mg("p-1", PEND + [a_send("sp1", "implPP")]), None)
+check("pending resume: reported done again after the resume raises", "no independent check" in (mg("p-2", PEND + [a_send("sp1", "implPP"), *hb("implPP", "again\nSTATUS: done")]) or ""), True)
+
+# subagent edits: only subagents that are not implementer/verifier/reviewer/Explore count as the main session's own work
+sd = proj / "sa-1" / "subagents"
+sd.mkdir(parents=True)
+def sub_agent(aid, kind, entries):
+    (sd / f"agent-{aid}.jsonl").write_text("".join(json.dumps(side(x)) + "\n" for x in entries))
+    (sd / f"agent-{aid}.meta.json").write_text(json.dumps({"agentType": kind}))
+sub_agent("gp1", "general-purpose", [ED("/w/gp.py")])
+sub_agent("ex1", "Explore", [BS("sed -i s/a/b/ /w/ex.py")])
+sub_agent("rv1", "reviewer", [BS("sed -i s/a/b/ /w/rv.py")])
+sub_agent("vf1", "verifier", [ED("/w/vf.py")])
+sub_agent("im1", "implementer", [ED("/w/im.py"), ED("/w/im.css")])
+whys = mg("sa-1", [a_agent("ug", "general-purpose", "x"), agent_res("ug", "gp1"), a_agent("ue", "Explore", "x"), agent_res("ue", "ex1")]) or ""
+check("subagents: general-purpose edit counts; Explore, reviewer, verifier and implementer edits do not",
+      ("/w/gp.py" in whys, any(x in whys for x in ("ex.py", "rv.py", "vf.py", "im.py"))), (True, False))
+sd2 = proj / "sa-2" / "subagents"
+sd2.mkdir(parents=True)
+(sd2 / "agent-implU.jsonl").write_text(json.dumps(side(WR("/w/ui/app.css"))) + "\n")
+(sd2 / "agent-implU.meta.json").write_text(json.dumps({"agentType": "implementer"}))
+IU = [a_agent("uu", "implementer", "x"), agent_res("uu", "implU"), *hb("implU", "ok\nSTATUS: done")]
+check("implementer UI: done with no verifier adds the rendered-result requirement", "390px" in (mg("sa-2", IU) or ""), True)
+check("implementer non-UI: no rendered-result requirement", "390px" in (mg("sa-3", [a_agent("uu", "implementer", "x"), agent_res("uu", "implN"), *hb("implN", "ok\nSTATUS: done")]) or ""), False)
+check("implementer UI: FAIL block carries it too", "390px" in (mg("sa-2", IU + [a_agent("vu", "verifier", "Retry-target: implU"), agent_res("vu", "verU"), *hb("verU", "VERDICT: FAIL\nFAILURE: no")]) or ""), True)
+# T-side retry-skipped is logged once per (T, verifier)
+fsk = ta_tr("g-rs2", [a_agent("uk", "implementer", "x"), agent_res("uk", "implK"), *hb("implK", "ok\nSTATUS: done"), a_agent("vk", "verifier", "Retry-target: implK"), agent_res("vk", "verK"), *hb("verK", "VERDICT: FAIL\nFAILURE: nope")])
+guard_blocks(fsk, last_assistant_message="Retry skipped: brief wrong, nope"); guard_blocks(fsk, last_assistant_message="Retry skipped: brief wrong, nope")
+check("retry-skipped: logged once per (T, verifier) with the reason", [(e["agent"], e["reason"]) for e in ta_events() if e["event"] == "retry-skipped" and e["agent"] == "implK"], [("implK", "brief wrong, nope")])
+
 # try-again stats
 (ta / "logs" / "try-again.jsonl").write_text("".join(json.dumps(e) + "\n" for e in [
     {"event": "verify-pass", "agent": "A", "attempt": 1}, {"event": "verify-fail", "agent": "B", "attempt": 1}, {"event": "verify-pass", "agent": "B", "attempt": 2},
     {"event": "verify-fail", "agent": "C", "attempt": 1}, {"event": "exhausted", "agent": "C"}, {"event": "nudge", "agent": "D"},
-    {"event": "nudge-outcome", "agent": "D", "status": "done"}, {"event": "repeat-fail", "agent": "C"}]))
+    {"event": "nudge-outcome", "agent": "D", "status": "done"}, {"event": "repeat-fail", "agent": "C"},
+    {"event": "retry-skipped", "agent": "C", "reason": "r1"}, {"event": "retry-skipped", "agent": "main", "reason": "r2"}, {"event": "main-unverified", "agent": "main"},
+    {"event": "verify-fail", "agent": "main", "attempt": 1}, {"event": "verify-pass", "agent": "main", "attempt": 2}]))
 stats = subprocess.run([str(B / "try-again"), "stats"], capture_output=True, text=True, env=ta_env)
 print(stats.stdout, end="")
-check("stats: pass rate by attempt, nudges, counters", ("passed by attempt 1: 1/3" in stats.stdout, "passed by attempt 2: 2/3" in stats.stdout, "nudges sent: 1; outcomes: done=1" in stats.stdout, "repeat-fail: 1" in stats.stdout), (True,) * 4)
+check("stats: pass rate by attempt, nudges, counters", ("passed by attempt 1: 1/3" in stats.stdout, "passed by attempt 2: 2/3" in stats.stdout, "nudges sent: 1; outcomes: done=1" in stats.stdout, "repeat-fail: 1" in stats.stdout, "main (own code/UI) verdicts by attempt: 1: fail=1; 2: pass=1" in stats.stdout, "retry-skipped: 2; last: r1 | r2  main-unverified: 1" in stats.stdout), (True,) * 6)
 
 print(f"{'FAILED' if fails else 'OK'}: {fails} failure(s)")
 sys.exit(1 if fails else 0)

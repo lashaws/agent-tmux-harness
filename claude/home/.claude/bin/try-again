@@ -25,10 +25,10 @@ def main() -> int:
         print(f"no log: {e}", file=sys.stderr)
         return 1
     verdict = {"verify-pass", "verify-fail", "cant-run"}
-    judged = {e["agent"] for e in events if e.get("event") in verdict and e.get("agent")}
+    judged = {e["agent"] for e in events if e.get("event") in verdict and e.get("agent") and e["agent"] != "main"}
     passed: dict[str, int] = {}
     for e in events:
-        if e.get("event") == "verify-pass" and e.get("agent"):
+        if e.get("event") == "verify-pass" and e.get("agent") and e["agent"] != "main":
             passed[e["agent"]] = min(passed.get(e["agent"], 99), int(e.get("attempt") or 1))
     print(f"implementers verified: {len(judged)}")
     for k in (1, 2, 3):
@@ -38,6 +38,13 @@ def main() -> int:
     out = Counter(e.get("status") for e in events if e.get("event") == "nudge-outcome")
     print(f"nudges sent: {nudges}; outcomes: " + (", ".join(f"{k}={v}" for k, v in sorted(out.items())) or "none yet"))
     c = Counter(e.get("event") for e in events)
+    main: dict[int, Counter] = {}
+    for e in events:
+        if e.get("agent") == "main" and e.get("event") in verdict:
+            main.setdefault(int(e.get("attempt") or 1), Counter())[e["event"].replace("verify-", "")] += 1
+    print("main (own code/UI) verdicts by attempt: " + ("; ".join(f"{k}: " + " ".join(f"{n}={m[n]}" for n in sorted(m)) for k, m in sorted(main.items())) or "none yet"))
+    reasons = [e.get("reason", "") for e in events if e.get("event") == "retry-skipped"]
+    print(f"retry-skipped: {len(reasons)}" + ("; last: " + " | ".join(reasons[-3:]) if reasons else "") + f"  main-unverified: {c['main-unverified']}")
     print("  ".join(f"{k}: {c[k]}" for k in ("repeat-fail", "exhausted", "cant-run", "verify-missing", "hook-error")))
     return 0
 

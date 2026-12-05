@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""orphan-reap: kill shell subshells that outlived the Claude Bash command that started them.
+
+    orphan-reap [--dry-run] [--quiet] [--min-age MIN] [--min-cpu FRACTION]
+
+A Bash tool command runs as `/bin/zsh -c source …/shell-snapshots/… && eval '…' && pwd -P >|
+/tmp/claude-XXXX-cwd`. A `( … ) &` inside it forks a subshell that keeps that same command line.
+If the command is killed (tool timeout, session closed) before it reaps its jobs, the subshell is
+re-parented to launchd (PPID 1) and nothing ever stops it. 2026-12-02: eight `(while :; do :; done) &`
+loops from a stress test ran 4.5 h at ~70% CPU each.
+
+A process is reaped only when all hold:
+  - it is mine, its parent is launchd (PPID 1), so no live command owns it;
+  - its own command line is that Claude wrapper (an exec'd program such as `npm run dev` started
+    with nohup has its own command line, so it is never matched);
+  - it has run --min-age minutes (default 10) and its own CPU time is at least --min-cpu
+    (default 0.5) of that: the shell itself is spinning. A subshell that only waits on a child
+    (e.g. `(cd app && npm run dev) &`) uses almost no CPU and is spared.
+
+Runs from the Stop and SessionStart hooks. Log: ~/.claude/logs/orphan-reap.log.
+"""
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime
+
+args = sys.argv[1:]
+dry = "--dry-run" in args
+quiet = "--quiet" in args
+
+
+def opt(name, default):
+    if name in args:
+        return float(args[args.index(name) + 1])
+    return default
+
+
+min_age_s = opt("--min-age", 10) * 60
+min_cpu = opt("--min-cpu", 0.5)
+
+WRAPPER = re.compile(r"^/bin/(zsh|bash) -c source \S*/\.claude/shell-snapshots/snapshot-")
+CWD_TRAILER = re.compile(r"pwd -P >\| /tmp/claude-[0-9a-f]+-cwd\s*$")
+
+
+def secs(t):
+    """ps etime/time: [[dd-]hh:]mm:ss[.cc] -> seconds."""
+    days = 0
+    if "-" in t:
+        d, t = t.split("-", 1)
+        days = int(d)
+    parts = [float(p) for p in t.split(":")]
+    while len(parts) < 3:
+        parts.insert(0, 0.0)
+    h, m, s = parts
+    return days * 86400 + h * 3600 + m * 60 + s
+
+
+out = subprocess.run(
+    ["ps", "-Ao", "pid=,ppid=,uid=,etime=,time=,command="],
+    capture_output=True, text=True, check=True,
+).stdout
+
+me = os.getuid()
+victims = []
+for line in out.splitlines():
+    f = line.split(None, 5)
+    if len(f) < 6:
+        continue
+    pid, ppid, uid, etime, cputime, cmd = int(f[0]), int(f[1]), int(f[2]), f[3], f[4], f[5]
+    if uid != me or ppid != 1 or pid == os.getpid():
+        continue
+    if not (WRAPPER.search(cmd) and CWD_TRAILER.search(cmd)):
+        continue
+    age, cpu = secs(etime), secs(cputime)
+    if age < min_age_s or cpu < min_cpu * age:
+        continue
+    victims.append((pid, age, cpu, cmd))
+
+if not victims:
+    sys.exit(0)
+
+log_path = os.path.expanduser("~/.claude/logs/orphan-reap.log")
+os.makedirs(os.path.dirname(log_path), exist_ok=True)
+stamp = datetime.now().astimezone().isoformat(timespec="seconds")
+with open(log_path, "a") as log:
+    for pid, age, cpu, cmd in victims:
+        m = re.search(r"eval '(.*)' < /dev/null", cmd)
+        snippet = (m.group(1) if m else cmd)[:160]
+        msg = f"{stamp} {'would kill' if dry else 'killed'} pid={pid} age={age/60:.0f}m cpu={cpu/60:.0f}m :: {snippet}"
+        if not dry:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                continue
+        log.write(msg + "\n")
+        if not quiet:
+            print(msg)
+
+if not dry:
+    time.sleep(1)
+    for pid, *_ in victims:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass

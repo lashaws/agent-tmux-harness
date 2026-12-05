@@ -36,8 +36,27 @@ body { margin: 0; background: var(--paper); color: var(--ink); font: 16px/1.5 va
 .vz-badge { font: 600 0.72rem/1 var(--font); letter-spacing: 0.04em; text-transform: uppercase; padding: 5px 9px; border-radius: 99px; border: 1px solid var(--rule); background: var(--paper); color: var(--muted); }
 .vz-badge-illus { border-color: var(--series-2); color: var(--ink); }
 .vz-figure figcaption { font-weight: 650; font-size: 1.1rem; line-height: 1.3; margin: 0 0 12px; }
-.vz-stage { display: block; width: 100%; height: auto; max-width: 560px; margin: 0 auto; }
+.vz-stage { display: block; max-width: 100%; height: auto; margin: 0 auto; }
 .vz-source { color: var(--muted); font-size: 0.8rem; margin: 10px 0 0; }
+
+/* Comparison table (HTML, not SVG): a figure may hold this instead of a stage */
+table.vz-table { width: 100%; border-collapse: collapse; font-size: 0.95rem; font-variant-numeric: tabular-nums; }
+table.vz-table th, table.vz-table td { text-align: left; vertical-align: top; padding: 8px 10px; border-bottom: 1px solid var(--rule); }
+table.vz-table thead th { color: var(--muted); font-size: 0.78rem; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; border-bottom-width: 2px; }
+table.vz-table th[scope="row"] { font-weight: 650; color: var(--ink); }
+table.vz-table td.vz-was::before, table.vz-table td.vz-now::before { content: ""; display: inline-block; width: 0.6em; height: 0.6em; margin-right: 0.5em; border-radius: 50%; background: var(--series-6); }
+table.vz-table td.vz-now::before { background: var(--series-3); }
+@media (max-width: 520px) {
+  table.vz-table, table.vz-table tbody, table.vz-table tr, table.vz-table th, table.vz-table td { display: block; width: 100%; }
+  table.vz-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  table.vz-table tr { padding: 8px 0; border-bottom: 1px solid var(--rule); }
+  table.vz-table th, table.vz-table td { border-bottom: 0; padding: 4px 0; }
+  table.vz-table td[data-label] { display: grid; grid-template-columns: 5.5em 1fr; gap: 8px; align-items: baseline; }
+  table.vz-table td[data-label]::before { content: attr(data-label); color: var(--muted); font-size: 0.78rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+  table.vz-table td.vz-was[data-label]::before, table.vz-table td.vz-now[data-label]::before { width: auto; height: auto; margin: 0; border-radius: 0; background: none; display: block; }
+  table.vz-table td.vz-was { border-left: 4px solid var(--series-6); padding-left: 8px; }
+  table.vz-table td.vz-now { border-left: 4px solid var(--series-3); padding-left: 8px; }
+}
 
 /* SVG utilities (tokens only) */
 .vz-t { fill: var(--ink); font: 14px var(--font); }
@@ -50,6 +69,19 @@ body { margin: 0; background: var(--paper); color: var(--ink); font: 16px/1.5 va
 .vz-fill-4 { fill: var(--series-4); } .vz-fill-5 { fill: var(--series-5); } .vz-fill-6 { fill: var(--series-6); }
 .vz-stroke-1 { stroke: var(--series-1); } .vz-stroke-2 { stroke: var(--series-2); } .vz-stroke-3 { stroke: var(--series-3); }
 .vz-stroke-4 { stroke: var(--series-4); } .vz-stroke-5 { stroke: var(--series-5); } .vz-stroke-6 { stroke: var(--series-6); }
+
+/* Muted data marks (de-emphasized bars, dots) and arrowheads; tokens only */
+.vz-fill-muted { fill: var(--muted); fill-opacity: 0.4; }
+.vz-arrow { fill: var(--muted); }
+.vz-arrow-1 { fill: var(--series-1); }
+
+/* Stat tiles (HTML, not SVG): a figure may hold this instead of a stage */
+.vz-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 12px; }
+.vz-stat { min-width: 0; padding: 12px 14px; background: var(--paper); border: 1px solid var(--rule); border-radius: 10px; }
+.vz-stat-num { font-size: 2rem; font-weight: 700; line-height: 1.1; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.vz-stat-hero .vz-stat-num { color: var(--series-1); }
+.vz-stat-label { margin-top: 4px; font-size: 0.95rem; }
+.vz-stat-was { margin-top: 2px; color: var(--muted); font-size: 0.85rem; font-variant-numeric: tabular-nums; }
 
 /* Controls */
 .vz-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
@@ -100,7 +132,15 @@ body { margin: 0; background: var(--paper); color: var(--ink); font: 16px/1.5 va
 .vz-panel p { margin: 0 0 4px; font-weight: 600; }
 @media print {
   .vz-theme, .vz-bar, .vz-lab-row input, .vz-chip { display: none !important; }
-  .vz-figure { break-inside: avoid; border-color: transparent; padding: 0; }
+  .vz-figure { border-color: transparent; padding: 0; }
+  .vz-figure:has(> .vz-stage), .vz-figure:has(> .vz-print) { break-inside: avoid; }
+  .vz-figure figcaption { break-after: avoid; }
+  .vz-page h2, .vz-page h3 { break-after: avoid; }
+  .vz-stage { max-height: 8.4in; width: auto; }
+  .vz-figure:has(> .vz-stats) { break-inside: avoid; }
+  .vz-figure:has(> .vz-table) { break-inside: avoid; } /* moves whole if it fits; a table taller than a page still breaks between rows */
+  table.vz-table tr { break-inside: avoid; }
+  .vz-figure .vz-source { break-before: avoid; }
   .vz-figure.vz-printing > .vz-stage, .vz-figure.vz-printing > .vz-steps { display: none; }
   .vz-figure.vz-printing > .vz-print { display: block; }
 }

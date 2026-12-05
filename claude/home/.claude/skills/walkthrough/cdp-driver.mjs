@@ -48,6 +48,7 @@ const sessions = new Map();   // targetId -> sessionId
 const logs = new Map();       // targetId -> [{kind, ...}]
 const bySession = new Map();  // sessionId -> targetId
 const contexts = new Map();   // name -> browserContextId
+const opened = new Set();     // tabs this driver opened; closed on exit when the Chrome is shared
 
 ws.onmessage = (m) => {
   const msg = JSON.parse(m.data);
@@ -108,6 +109,7 @@ const routes = {
       p.browserContextId = contexts.get(context);
     }
     const { targetId } = await send('Target.createTarget', p);
+    opened.add(targetId);
     await session(targetId); await waitLoaded(targetId);
     return { tab: targetId };
   },
@@ -143,13 +145,20 @@ const routes = {
   'POST /cdp': async ({ tab, method, params }) => (tab ? cdp(tab, method, params) : send(method, params)),
   // Network >= 400, Runtime.exceptionThrown, console.error since last read (clear defaults true).
   'POST /log': async ({ tab, clear = true }) => { const l = logs.get(tab) || []; const out = [...l]; if (clear) l.length = 0; return out; },
-  'POST /close': async ({ tab }) => { await send('Target.closeTarget', { targetId: tab }); return { ok: true }; },
+  'POST /close': async ({ tab }) => { await send('Target.closeTarget', { targetId: tab }); opened.delete(tab); return { ok: true }; },
   'POST /quit': async () => { setTimeout(shutdown, 50); return { ok: true }; },
 };
 
+// A Chrome this driver launched is closed. One it attached to is shared with other sessions:
+// close only the tabs and contexts this driver opened, so nothing is left behind and nobody else's tab goes.
 async function shutdown() {
-  try { await send('Browser.close'); } catch {}
-  try { chromeProc?.kill(); } catch {}
+  if (chromeProc) {
+    try { await send('Browser.close'); } catch {}
+    try { chromeProc.kill(); } catch {}
+  } else {
+    for (const targetId of opened) { try { await send('Target.closeTarget', { targetId }); } catch {} }
+    for (const id of contexts.values()) { try { await send('Target.disposeBrowserContext', { browserContextId: id }); } catch {} }
+  }
   process.exit(0);
 }
 ws.onclose = () => process.exit(0);

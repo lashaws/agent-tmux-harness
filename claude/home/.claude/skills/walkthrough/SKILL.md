@@ -78,6 +78,10 @@ Errors return HTTP 500 with `{"error":...}`. Read the screenshot (Read tool on t
 
 ## 5. Finish
 
+- `/close` each tab you opened once you're done with it. On a shared Chrome (one the driver attached to, not
+  launched), `/quit` or the session ending closes only this driver's tabs and contexts, never Chrome. Any other
+  script you point at a shared Chrome closes its own targets too; `~/.claude/bin/cdp-tab-sweep` (Stop and
+  SubagentStop hooks) closes tabs idle for 2 h as the backstop.
 - Production or admin: sign out through the app's logout URL, confirm an authenticated endpoint now returns 401,
   `/quit`, then delete the profile folder. Never leave a prod admin session on disk.
 - Persistent low-risk profile: `/quit` and leave it.

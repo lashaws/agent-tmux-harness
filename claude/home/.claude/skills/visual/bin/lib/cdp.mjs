@@ -1,7 +1,7 @@
 // Raw Chrome DevTools Protocol over WebSocket, no dependencies (Node 26 global WebSocket).
 // Always launches a fresh headless Chrome with its own temp profile and an OS-chosen debugging
 // port; the profile is deleted on close. Never touches any other browser profile or port.
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -19,9 +19,16 @@ export async function launch() {
   ], { stdio: 'ignore' });
   let exited = false;
   proc.on('exit', () => { exited = true; });
+  // Kill every process using this run's unique profile dir, not just the spawned pid: Chrome can
+  // outlive a hung Browser.close or re-parent itself, which left orphaned headless browsers.
+  const killTree = (sig) => { spawnSync('pkill', [`-${sig}`, '-f', dir]); };
+  const backstop = () => killTree('KILL');
+  process.on('exit', backstop);
   const cleanup = async () => {
     if (!exited) { proc.kill('SIGTERM'); for (let i = 0; i < 30 && !exited; i++) await sleep(100); }
     if (!exited) proc.kill('SIGKILL');
+    killTree('KILL');
+    process.off('exit', backstop);
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   };
 
@@ -87,7 +94,7 @@ export async function launch() {
         return page;
       },
       async close() {
-        try { await send('Browser.close'); } catch { /* already gone */ }
+        try { await Promise.race([send('Browser.close'), sleep(1500)]); } catch { /* already gone */ }
         try { ws.close(); } catch { /* already closed */ }
         await cleanup();
       },
