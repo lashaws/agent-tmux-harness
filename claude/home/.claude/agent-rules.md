@@ -28,10 +28,16 @@ subagents, SendMessage), use your tool's nearest equivalent.
   silently, or add a default, fallback or `|| true` that hides it; a missing config, input or
   dependency is an error, not an empty value. The same goes for your own work: when a step
   fails, say so at the top of the reply with the output, never route around it unmentioned.
+  Hooks: only a guard exits 2 (it blocks on purpose). Any other hook failure exits 1 with the
+  reason on stderr (shown, not blocking), or a backgrounded one appends it to
+  `~/.claude/logs/<name>.log`. A deliberate skip (tool not installed, nothing to do) is not a
+  failure; give it a one-line comment saying why.
 - **Live claims carry evidence.** A claim about a running system comes with the command that
   observed it and its output. Config isn't behavior; a doc isn't the system.
 - **Walk Lashaw through human steps.** When a step needs a person (sign-in, MFA, a web console,
-  a desktop app), use the `walkthrough` skill: Lashaw does only the sign-in; you drive the rest.
+  a desktop app), Lashaw does only the sign-in; you drive the rest. Personal work uses the
+  `agent-browser` skill; use `walkthrough` instead for a second signed-out user, passkeys, a
+  throwaway production profile, or anything under `~/work` (agent-browser refuses work).
 - **Plans by dependency, never dates.** Order steps by what blocks what, not by a calendar.
 - **Automation fixes or blocks, never just reports.** "Automated" means one command does the
   whole job, not a schedule. Add cron, launchd or cloud routines only when Lashaw names one.

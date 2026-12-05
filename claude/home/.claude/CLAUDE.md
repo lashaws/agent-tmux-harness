@@ -5,10 +5,10 @@ curator gates, egress rules and clinical-scope rules.
 
 ## Default for every task: finish it yourself
 
-- **Finish the whole goal in this session.** A list of findings is where the work starts: fix
-  what you find instead of reporting it. Send independent work to subagents in one message.
+- **Finish the whole goal in this session** (the shared rule below). A list of findings is
+  where the work starts: fix what you find instead of reporting it.
 - **Approval stands.** Once Lashaw approves a plan or a step, don't ask again about anything
-  inside it. Don't end a turn with "want me to…?" or with a list of steps for them to do.
+  inside it.
 - **When a step has to be Lashaw's** (a permission denial, a sign-in, MFA, a QR code, a
   curator-only command), put the exact command in this message: each in its own fenced
   ```bash block, no `cd … &&`, each with what it does and the output to expect. Never write
@@ -44,9 +44,8 @@ curator gates, egress rules and clinical-scope rules.
 - **Recent sessions** in the project are recapped at session start, to Lashaw and to you, one line
   each (unfinished first, then the last finished ones). Open one only when Lashaw's prompt
   continues it; otherwise ignore the list. End a reply that leaves work open with a `Next:` line.
-- **Stop only for** a decision the project reserves for Lashaw (in life-wiki: egress, scope,
-  spend tier, git-history rewrite, `curator-gate` items), something destructive or
-  irreversible, or a real permission block. Say which one it is.
+- **Reserved decisions** (the shared "stop only for" rule) include, in life-wiki: egress,
+  scope, spend tier, git-history rewrite and `curator-gate` items.
 - **End when it's done.** No "next steps", "you might also" or "one more thing" by default. If
   an idea is worth doing and in scope, do it instead of suggesting it. Raise something only if
   it needs Lashaw's decision or is a risk they'd want to know about. In a clinical record, a

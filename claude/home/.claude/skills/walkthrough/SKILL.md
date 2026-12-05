@@ -1,6 +1,6 @@
 ---
 name: walkthrough
-description: Open a headed Chrome over CDP that Lashaw signs into, then drive and check everything else yourself. Use when a step needs a human (sign-in, MFA, a web console or SaaS app, a desktop app), when Lashaw says "walk me through", "spin up a browser", "complete this autonomously", or when a live check needs a signed-in browser session. Lashaw does only the sign-in; you do the rest.
+description: Open a headed Chrome over CDP that Lashaw signs into, through a long-lived driver, then drive and check everything else yourself. Use for a second signed-out user (browser contexts), passkeys (virtual authenticator), a throwaway profile for a production or admin session, or any browser step in a work session (~/work, ~/.claude-work). For an ordinary personal sign-in, smoke test or "walk me through it", use agent-browser instead. Lashaw does only the sign-in; you do the rest.
 ---
 
 # Walkthrough: one sign-in, then you drive
