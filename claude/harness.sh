@@ -2,7 +2,7 @@
 # harness.sh — keep the Claude Code harness (personal ~/.claude and work ~/.claude-work)
 # in this repo, and put it back on any Mac.
 #
-#   bash harness.sh capture   run tests/, then live files in manifest.txt -> home/  (run after changing the harness)
+#   bash harness.sh capture   snapshot the live files, run tests/ on the snapshot, then capture it -> home/  (run after changing the harness)
 #   bash harness.sh diff      what differs between this machine and the repo; exit 1 if anything
 #   bash harness.sh install   home/ -> this machine; backs up every file it replaces
 #
@@ -87,8 +87,9 @@ strip_am() {
   if jq -e --arg k "$AMK" 'has($k)' "$1" >/dev/null 2>&1; then jq --indent 2 --arg k "$AMK" 'del(.[$k])' "$1"; else cat "$1"; fi
 }
 
+# capture_to <dest> [<source-root>] — scrubbed copy of the manifest files (source defaults to $HOME)
 capture_to() {
-  copy_tree "$HOME" "$1"
+  copy_tree "${2:-$HOME}" "$1"
   swap "$1" "$HOME" "$PLACEHOLDER"
   scrub "$1" fwd
   local f
@@ -118,10 +119,29 @@ leak_gate() {
 
 cmd_capture() {
   [ -f "$SCRUB_MAP" ] || { echo "No scrub map at $SCRUB_MAP: capture would publish private strings. Create it (real<TAB>placeholder per line)." >&2; exit 1; }
-  python3 -I "$HERE/tests/test_harness.py" >/dev/null \
-    || { python3 -I "$HERE/tests/test_harness.py" | grep -v '^PASS' >&2; echo "Harness tests failed; nothing captured." >&2; exit 1; }
-  local tmp; tmp="$(mktemp -d)"
-  capture_to "$tmp"
+  # One frozen snapshot: tests and capture both use it, so a session editing live files can't split them.
+  CAP_SNAP="$(mktemp -d)"; CAP_LOG="$(mktemp)"; CAP_MARK="$(mktemp)"; CAP_TMP=""
+  trap 'rm -rf "$CAP_SNAP" "$CAP_LOG" "$CAP_MARK" "$CAP_TMP"' EXIT
+  touch "$CAP_MARK"
+  copy_tree "$HOME" "$CAP_SNAP"
+  mkdir -p "$CAP_SNAP/.harness-tests"
+  cp -p "$HERE/tests/test_harness.py" "$CAP_SNAP/.harness-tests/"
+  if ! HARNESS_BIN="$CAP_SNAP/.claude/bin" python3 -I "$CAP_SNAP/.harness-tests/test_harness.py" > "$CAP_LOG" 2>&1; then
+    grep -v '^PASS' "$CAP_LOG" >&2 || true
+    local e changed=""
+    while IFS= read -r e; do
+      changed+="$(find "$HOME/$e" -newer "$CAP_MARK" -type f -not -path '*__pycache__*' -not -name '*.pyc' 2>/dev/null | sed 's/^/ /' || true)"$'\n'
+    done < <(entries)
+    [ "$HERE/tests/test_harness.py" -nt "$CAP_MARK" ] && changed+=" $HERE/tests/test_harness.py"$'\n'
+    changed="$(printf '%s' "$changed" | grep . || true)"
+    if [ -n "$changed" ]; then
+      echo "capture: these changed while tests ran (another session editing?):" $(printf '%s' "$changed" | tr '\n' ' ') >&2
+      echo "Re-run capture once they settle." >&2
+    fi
+    echo "Harness tests failed; nothing captured." >&2; exit 1
+  fi
+  local tmp; tmp="$(mktemp -d)"; CAP_TMP="$tmp"
+  capture_to "$tmp" "$CAP_SNAP"
   rm -rf "$REPO_HOME"; mv "$tmp" "$REPO_HOME"
   leak_gate || exit 1
   if command -v gitleaks >/dev/null 2>&1; then
