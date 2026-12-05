@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""try-again stats [--log PATH]: what the implementer try-again loop did, from <home>/logs/try-again.jsonl
+(<home> = $TRY_AGAIN_HOME or ~/.claude)."""
+import json
+import os
+import sys
+from collections import Counter
+from pathlib import Path
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if not args or args[0] != "stats":
+        print(__doc__)
+        return 0
+    log = Path(args[args.index("--log") + 1]) if "--log" in args else Path(os.environ.get("TRY_AGAIN_HOME") or Path.home() / ".claude") / "logs" / "try-again.jsonl"
+    events = []
+    try:
+        for line in log.read_text().splitlines():
+            try:
+                events.append(json.loads(line))
+            except ValueError:
+                continue
+    except OSError as e:
+        print(f"no log: {e}", file=sys.stderr)
+        return 1
+    verdict = {"verify-pass", "verify-fail", "cant-run"}
+    judged = {e["agent"] for e in events if e.get("event") in verdict and e.get("agent")}
+    passed: dict[str, int] = {}
+    for e in events:
+        if e.get("event") == "verify-pass" and e.get("agent"):
+            passed[e["agent"]] = min(passed.get(e["agent"], 99), int(e.get("attempt") or 1))
+    print(f"implementers verified: {len(judged)}")
+    for k in (1, 2, 3):
+        n = sum(1 for a in passed.values() if a <= k)
+        print(f"  passed by attempt {k}: {n}/{len(judged)}" + (f" ({100 * n // len(judged)}%)" if judged else ""))
+    nudges = sum(1 for e in events if e.get("event") == "nudge")
+    out = Counter(e.get("status") for e in events if e.get("event") == "nudge-outcome")
+    print(f"nudges sent: {nudges}; outcomes: " + (", ".join(f"{k}={v}" for k, v in sorted(out.items())) or "none yet"))
+    c = Counter(e.get("event") for e in events)
+    print("  ".join(f"{k}: {c[k]}" for k in ("repeat-fail", "exhausted", "cant-run", "verify-missing", "hook-error")))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

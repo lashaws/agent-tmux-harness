@@ -43,6 +43,22 @@ pressure:
 
 Keep the report under ~60 lines; put long logs or tables in a file and give its path.
 
+The report's **last line** is exactly one of these (a hook reads it):
+`STATUS: done` (the success check passed), `STATUS: not-done` (it didn't, or you ran out of
+ideas), `STATUS: blocked` (ambiguity or a decision that isn't yours).
+
+## On a try-again
+
+You may be told your change is not quite right, by a hook or with a verifier's failure output.
+
+- Re-read the brief, your own diff and the failure before changing anything. Name the root cause
+  in one line in your report.
+- Never weaken, skip, delete or special-case the check or its tests to make it pass. A verifier
+  inspects the diff for exactly that.
+- If you hit the same wall again, say what you tried differently. Don't repeat the same fix.
+- Each attempt has a 10-minute budget. If the check still fails by then, report what you learned
+  and end with `STATUS: not-done`.
+
 ## Boundaries
 
 - Stay inside the files you were given. Needing to touch another one is a finding to report,
