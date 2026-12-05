@@ -52,6 +52,11 @@
             "type": "command",
             "command": "$HOME/.claude/hooks/stop-handback-guard.py",
             "timeout": 5
+          },
+          {
+            "type": "command",
+            "command": "$HOME/.claude/hooks/retry-guard.py",
+            "timeout": 5
           }
         ]
       }
@@ -96,6 +101,16 @@
             "type": "command",
             "command": "$HOME/.claude/hooks/subagent-background-tasks.sh",
             "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "^implementer$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$HOME/.claude/hooks/implementer-try-again.py",
+            "timeout": 5
           }
         ]
       }

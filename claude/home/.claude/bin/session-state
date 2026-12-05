@@ -300,6 +300,221 @@ def open_tasks(transcript: Path) -> list[str]:
     return sorted(i for i, t in st["tasks"].items() if t["running"] and t["kind"] in ("shell", "monitor", "human"))
 
 
+AGENT_TOOLS = ("Agent", "Task")
+RESULT = re.compile(r"<result>(.*?)</result>", re.S)
+RETRY_TARGET = re.compile(r"Retry-target:\s*`?([\w-]+)")
+STATUS_LINE = re.compile(r"^\W*STATUS:\s*(done|not-done|blocked)\b", re.I)
+VERDICT_LINE = re.compile(r"^\W*VERDICT:\s*(PASS|FAIL|CANT-RUN)\b", re.I)
+FAILURE_LINE = re.compile(r"^\W*FAILURE:\s*(.*)$", re.I | re.M)
+
+
+HANDBACK = re.compile(r'<agent-message from="([\w-]+)">(.*?)</agent-message>', re.S)
+HANDBACK_PLACEHOLDER = "This agent's report was delivered to you as a message"
+
+
+def dedent_report(body: str) -> str:
+    """The report inside an <agent-message> frame: text after "The report follows:", the harness's 2-space indent removed."""
+    body = body.split("The report follows:", 1)[-1].lstrip("\n")
+    return "\n".join(ln[2:] if ln.startswith("  ") else ln for ln in body.splitlines()).strip()
+
+
+def handback_report(agent_transcript: str) -> str:
+    """The `message` of the last SubagentHandback call in a subagent transcript if no assistant entry follows it, else "" (unreadable counts as none)."""
+    out = ""
+    try:
+        with open(agent_transcript, "rb") as fh:
+            for raw in fh:
+                if b"SubagentHandback" not in raw and b"assistant" not in raw:
+                    continue
+                try:
+                    entry = json.loads(raw)
+                except ValueError:
+                    continue
+                content = (entry.get("message") or {}).get("content")
+                if b"SubagentHandback" not in raw and isinstance(entry, dict) and entry.get("type") == "assistant":
+                    out = ""  # the agent spoke after its hand-back: that hand-back is stale
+                    continue
+                for b in content if isinstance(content, list) else []:
+                    if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "SubagentHandback":
+                        out = str((b.get("input") or {}).get("message") or out)
+    except OSError:
+        pass
+    return out
+
+
+def last_status(report: str) -> str | None:
+    """STATUS value on the last non-blank line of an implementer report, else None."""
+    lines = [ln for ln in report.splitlines() if ln.strip()]
+    m = STATUS_LINE.match(lines[-1]) if lines else None
+    return m.group(1).lower() if m else None
+
+
+def retry_state(transcript_path) -> dict:
+    """Try-again view of a main-session transcript, one single pass (no cache), keyed by implementer agent id in launch order:
+      {T: {"statuses": [STATUS per report, None if missing], "report_orders": [position per report], "sends": [SendMessage positions to T], "attempt": 1 + real retries (FAIL checks followed by a SendMessage),
+           "verifiers": [{"id", "verdict": PASS|FAIL|CANT-RUN|UNKNOWN|None (still running), "failure", "launch", "done", "sends_after", "attempt"}]}}
+    A SendMessage to a verifier that already reported is a new check at that position (id "<verifier>#n"), pending until its next report.
+    Agent launches come from Agent tool_use blocks, ids from async launch results (toolUseResult.agentId), reports from a
+    synchronous tool_result or a <task-notification> <result> (user entry, queue-operation or attachment, de-duplicated).
+    A verifier is any launch whose prompt has `Retry-target: T`. Raises OSError (unreadable) or ValueError (bad JSON line)."""
+    launches: dict[str, dict] = {}  # tool_use id -> {type, prompt, order}
+    agents: dict[str, dict] = {}    # agent id -> {type, prompt, launch, reports: [(order, text)]}
+    sends: dict[str, list[int]] = {}
+    seen: set[str] = set()
+
+    early: dict[str, list] = {}  # a foreground agent's hand-back is logged before its launch result
+
+    def report(aid: str, text: str, order: int) -> None:
+        if aid not in agents:
+            early.setdefault(aid, []).append((text, order))
+        elif text not in (r[1] for r in agents[aid]["reports"][-1:]):
+            agents[aid]["reports"].append((order, text))
+
+    def note(text: str, order: int) -> None:
+        for block in HANDBACK.findall(text):  # a SubagentHandback report, framed and indented by the harness
+            if block not in seen:
+                seen.add(block)
+                report(block[0], dedent_report(block[1]), order)
+        if not text.lstrip().startswith("<task-notification>"):
+            return
+        for block in NOTE.findall(text):
+            tid, res = TASK_ID.search(block), RESULT.search(block)
+            if tid and res and block not in seen and not res.group(1).lstrip().startswith(HANDBACK_PLACEHOLDER):
+                seen.add(block)
+                report(tid.group(1), res.group(1).strip(), order)
+
+    with open(transcript_path, "rb") as fh:
+        for order, raw in enumerate(fh):
+            if not (b"subagent_type" in raw or b"task-notification" in raw or b"agent-message" in raw or b"SendMessage" in raw
+                    or (b"tool_result" in raw and any(t.encode() in raw for t in launches))):
+                continue
+            try:
+                entry = json.loads(raw)
+            except ValueError:
+                if not raw.endswith(b"\n"):
+                    continue  # a half-written last line
+                raise
+            if not isinstance(entry, dict) or entry.get("isSidechain"):
+                continue
+            kind, content = entry.get("type"), (entry.get("message") or {}).get("content")
+            if kind == "queue-operation" and entry.get("operation") == "enqueue":
+                note(entry.get("content") or "", order)
+            elif kind == "attachment":
+                note(str((entry.get("attachment") or {}).get("prompt") or ""), order)
+            elif kind == "assistant":
+                for b in content if isinstance(content, list) else []:
+                    if not isinstance(b, dict) or b.get("type") != "tool_use":
+                        continue
+                    inp = b.get("input") or {}
+                    if b.get("name") in AGENT_TOOLS and inp.get("subagent_type"):
+                        launches[b.get("id")] = {"type": inp["subagent_type"], "prompt": str(inp.get("prompt", "")), "order": order}
+                    elif b.get("name") == "SendMessage" and inp.get("to"):
+                        sends.setdefault(str(inp["to"]), []).append(order)
+            elif kind == "user":
+                for t in texts(content):
+                    note(t, order)
+                tur = entry.get("toolUseResult")
+                tur = tur if isinstance(tur, dict) else {}
+                for b in content if isinstance(content, list) else []:
+                    if not (isinstance(b, dict) and b.get("type") == "tool_result" and b.get("tool_use_id") in launches):
+                        continue
+                    ln = launches[b["tool_use_id"]]
+                    aid = str(tur.get("agentId") or b["tool_use_id"])
+                    agents.setdefault(aid, {"type": ln["type"], "prompt": ln["prompt"], "launch": ln["order"], "reports": []})
+                    for text, o in early.pop(aid, []):
+                        report(aid, text, o)
+                    if not tur.get("isAsync"):
+                        body = b.get("content")
+                        text = (body if isinstance(body, str) else "\n".join(texts(body))).strip()
+                        if not text.startswith(HANDBACK_PLACEHOLDER):  # a hand-back's real report is the <agent-message>
+                            report(aid, text, order)
+
+    def check_of(text: str) -> tuple[str, str]:
+        # the harness may put a "[harness: ...]" warning line above the report, so look at the first few lines
+        vm = next(filter(None, (VERDICT_LINE.match(ln) for ln in [ln for ln in text.splitlines() if ln.strip()][:5])), None)
+        fm = FAILURE_LINE.search(text)
+        return (vm.group(1).upper() if vm else "UNKNOWN"), (fm.group(1).strip() if fm else "")
+
+    out: dict[str, dict] = {}
+    for tid, a in agents.items():
+        if a["type"] != "implementer":
+            continue
+        mine = sends.get(tid, [])
+        vs = []
+        for vid, v in agents.items():
+            m = RETRY_TARGET.search(v["prompt"])
+            if not (m and m.group(1) == tid):
+                continue
+            # one check per launch, plus one per SendMessage that resumes the verifier after it reported
+            starts = [v["launch"]]
+            reps = lambda lo, hi: next(((o, t) for o, t in v["reports"] if lo <= o < hi), None)  # noqa: E731
+            prev = reps(v["launch"], float("inf"))
+            for snd in sorted(sends.get(vid, [])):
+                if prev is not None and snd > prev[0]:
+                    starts.append(snd)
+                    prev = reps(snd, float("inf"))
+            for j, lo in enumerate(starts):
+                rep = reps(lo, starts[j + 1] if j + 1 < len(starts) else float("inf"))
+                verdict, failure = check_of(rep[1]) if rep else (None, "")
+                vs.append({"id": vid if j == 0 else f"{vid}#{j}", "verdict": verdict, "failure": failure, "launch": lo,
+                           "done": rep[0] if rep else None, "sends_after": sum(1 for x in mine if rep and x > rep[0])})
+        vs.sort(key=lambda x: x["launch"])
+        dones = sorted(x["done"] for x in vs if x["done"] is not None)
+
+        def retried(f: dict) -> bool:  # a FAIL followed by a SendMessage before the next check reported (follow-ups don't add attempts)
+            nxt = next((d for d in dones if d > f["done"]), float("inf"))
+            return f["verdict"] == "FAIL" and any(f["done"] < x < nxt for x in mine)
+        for x in vs:
+            x["attempt"] = 1 + sum(1 for f in vs if f["done"] is not None and (x["done"] is None or f["done"] < x["done"]) and f is not x and retried(f))
+        out[tid] = {"statuses": [last_status(t) for _, t in a["reports"]], "report_orders": [o for o, _ in a["reports"]], "sends": mine,
+                    "attempt": 1 + sum(1 for f in vs if f["done"] is not None and retried(f)), "verifiers": vs}
+    return out
+
+
+def ta_home() -> Path:
+    return Path(os.environ.get("TRY_AGAIN_HOME") or str(HOME / ".claude"))
+
+
+def ta_log(data: dict, event: str, **fields) -> None:
+    """Append one event to <home>/logs/try-again.jsonl (shared by the try-again hooks)."""
+    rec = {"ts": datetime.now().astimezone().isoformat(timespec="seconds"), "session": data.get("session_id") or "",
+           "project": os.path.basename(data.get("cwd") or ""), "event": event, **fields}
+    f = ta_home() / "logs" / "try-again.jsonl"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    with open(f, "a") as fh:
+        fh.write(json.dumps(rec) + "\n")
+
+
+def ta_marker(key: str) -> Path:
+    return ta_home() / "state" / "try-again" / re.sub(r"[^\w.-]", "_", key)
+
+
+def ta_once(key: str) -> bool:
+    """True the first time `key` is seen (a marker file under <home>/state/try-again/), False after."""
+    p = ta_marker(key)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        p.touch(exist_ok=False)
+        return True
+    except FileExistsError:
+        return False
+
+
+def ta_run(fn, data: dict) -> int:
+    """Run a try-again hook body; fail open but loud: log hook-error, one stderr line, exit 0."""
+    try:
+        fn()
+    except Exception as e:  # noqa: BLE001
+        import traceback
+        last = traceback.format_exc().strip().splitlines()[-1]
+        try:
+            ta_log(data, "hook-error", error=last)
+        except Exception:  # noqa: BLE001
+            pass
+        print(f"try-again hook error: {last}", file=sys.stderr)
+    return 0
+
+
 def live_sessions(cfgs: list[Path] | None = None) -> list[dict]:
     """Sessions with a live claude process: <config>/sessions/<pid>.json whose pid is alive and runs claude."""
     if cfgs is None:
