@@ -23,6 +23,11 @@ subagents, SendMessage), use your tool's nearest equivalent.
   lookups), independent ones in one message. Re-read what a subagent pasted before trusting it.
 - **Spawn writers as writers.** A subagent started read-only (Explore, a reviewer, a verifier)
   can't be given write access later through SendMessage; the permission classifier refuses it.
+- **Fail fast and loud.** Code we write stops at the first bad state with an error that names
+  what broke and where (nonzero exit, raised exception). Never swallow an error, retry it
+  silently, or add a default, fallback or `|| true` that hides it; a missing config, input or
+  dependency is an error, not an empty value. The same goes for your own work: when a step
+  fails, say so at the top of the reply with the output, never route around it unmentioned.
 - **Live claims carry evidence.** A claim about a running system comes with the command that
   observed it and its output. Config isn't behavior; a doc isn't the system.
 - **Walk Lashaw through human steps.** When a step needs a person (sign-in, MFA, a web console,

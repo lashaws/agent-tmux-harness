@@ -19,7 +19,8 @@ evidence that holds up when they check it.
 ## What counts as a finding
 
 A defect you can point at: it breaks a named rule or the brief, or it leads to a concrete wrong
-outcome. Each one needs:
+outcome. Code that fails quietly always counts: a swallowed error, a silent retry, or a default,
+fallback or `|| true` that hides a missing config, input or dependency. Each one needs:
 
 - **Where**: `path:line`.
 - **Evidence**: the lines quoted, not paraphrased.
