@@ -7,27 +7,60 @@
 # 127.0.0.1 only. Nothing is launched by an automation framework, so there are no automation
 # flags to remove. Sign-ins persist in the profile: each site needs Lashaw once.
 #
-#   agent-browser start [url]        launch (or reuse) the window; open url in it
+#   agent-browser start [--headless] [--throwaway] [url]
+#                                    launch (or reuse) the window; open url in it.
+#                                    --throwaway: a separate Chrome on port 9224 with a fresh temp
+#                                    profile (production/admin sign-ins); target it with
+#                                    AGENT_BROWSER_PORT=9224 and remove it with stop --throwaway
 #   agent-browser status             running or not, and the open tabs
 #   agent-browser wait <regex> [s]   block until a tab's URL matches (default 900 s);
 #                                    run in the background during a hand-over
-#   agent-browser stop               quit this Chrome only (not Lashaw's own Chrome)
+#   agent-browser stop [--throwaway] quit this Chrome and its driver only (not Lashaw's own Chrome);
+#                                    --throwaway also deletes the temp profile
 #   agent-browser help               the page commands: snapshot, click, type, goto, ...
+#
+# Personal sessions: profile .../agent-browser/profile, port 9222. Work sessions
+# (CLAUDE_CONFIG_DIR contains claude-work): profile .../agent-browser/work-profile, port 9223.
+# They never share either. AGENT_BROWSER_PORT overrides the port.
+# context and passkey go through agent-browser-driver.mjs, started in the background on first use
+# (127.0.0.1:9400 + port offset, or AGENT_BROWSER_DRIVER_PORT) and stopped by stop.
 set -euo pipefail
 
-# Personal accounts only. Work sessions (CLAUDE_CONFIG_DIR=~/.claude-work) have their own
-# headed-CDP Chrome and profiles; they must never drive this one.
+SUPPORT="$HOME/Library/Application Support/agent-browser"
+CHROME_APP="/Applications/Google Chrome.app"
 case "${CLAUDE_CONFIG_DIR:-}" in
-  *claude-work*) echo "agent-browser is the personal browser; work sessions use their own CDP Chrome (memory: live-test-walkthrough-recipe)" >&2; exit 4 ;;
+  *claude-work*) PROFILE="$SUPPORT/work-profile"; PORT="${AGENT_BROWSER_PORT:-9223}" ;;
+  *) PROFILE="$SUPPORT/profile"; PORT="${AGENT_BROWSER_PORT:-9222}" ;;
 esac
 
-PORT="${AGENT_BROWSER_PORT:-9222}"
-PROFILE="$HOME/Library/Application Support/agent-browser/profile"
-CHROME_APP="/Applications/Google Chrome.app"
-BASE="http://127.0.0.1:$PORT"
+# Everything derived from the port; a throwaway Chrome on this port swaps in its temp profile.
+derive() {
+  BASE="http://127.0.0.1:$PORT"
+  TFILE="$SUPPORT/throwaway-$PORT"
+  [ -f "$TFILE" ] && PROFILE="$(cat "$TFILE")"
+  DPORT="${AGENT_BROWSER_DRIVER_PORT:-$((9400 + PORT - 9222))}"
+  DPID="$SUPPORT/driver-$PORT.pid"
+}
+derive
 
 main_pid() { pgrep -f -- "--user-data-dir=$PROFILE" | while read -r p; do
   ps -o command= -p "$p" | grep -q -- '--type=' || { echo "$p"; break; }; done; }
+driver_up() { curl -fsS --max-time 2 "http://127.0.0.1:$DPORT/tabs" >/dev/null 2>&1; }
+ensure_driver() {
+  driver_up && return 0
+  mkdir -p "$SUPPORT"
+  nohup node "$(dirname "$0")/agent-browser-driver.mjs" --chrome-port "$PORT" --port "$DPORT" \
+    --profile "$PROFILE" >"$SUPPORT/driver-$PORT.log" 2>&1 </dev/null &
+  echo $! >"$DPID"
+  for _ in $(seq 40); do driver_up && return 0; sleep 0.25; done
+  echo "driver did not start; see $SUPPORT/driver-$PORT.log" >&2; exit 1
+}
+stop_driver() {
+  [ -f "$DPID" ] || return 0
+  local dp; dp="$(cat "$DPID")"; rm -f "$DPID"
+  kill -TERM "$dp" 2>/dev/null || return 0   # shutdown closes the tabs and contexts it opened
+  for _ in $(seq 20); do kill -0 "$dp" 2>/dev/null || break; sleep 0.25; done
+}
 up() { [ -n "$(main_pid)" ] && curl -fsS --max-time 2 "$BASE/json/version" >/dev/null 2>&1; }
 tabs() { curl -fsS --max-time 3 "$BASE/json/list" | python3 -c '
 import json,sys
@@ -37,21 +70,32 @@ for t in json.load(sys.stdin):
 cmd="${1:-status}"; shift || true
 case "$cmd" in
   start)
-    url="${1:-}"
+    headless=0; throwaway=0; url=""
+    for a in "$@"; do case "$a" in
+      --headless) headless=1 ;; --throwaway) throwaway=1 ;; *) url="$a" ;; esac; done
+    if [ "$throwaway" = 1 ]; then
+      PORT="${AGENT_BROWSER_THROWAWAY_PORT:-9224}"; derive
+      if [ ! -f "$TFILE" ]; then
+        mkdir -p "$SUPPORT"; chmod 700 "$SUPPORT"
+        PROFILE="$(mktemp -d "${TMPDIR:-/tmp}/agent-browser-throwaway.XXXXXX")"
+        echo "$PROFILE" >"$TFILE"
+      fi
+    fi
     if ! up && curl -fsS --max-time 2 "$BASE/json/version" >/dev/null 2>&1; then
       echo "port $PORT is taken by another browser; set AGENT_BROWSER_PORT" >&2; exit 2
     fi
-    mkdir -p "$PROFILE"; chmod 700 "$(dirname "$PROFILE")"
+    mkdir -p "$PROFILE"; chmod 700 "$SUPPORT"
     # With the same --user-data-dir, a second launch hands the URL to the running window.
     # -g: open behind whatever Lashaw is using (focus-guard catches any later activation).
     open -gna "$CHROME_APP" --args --user-data-dir="$PROFILE" --remote-debugging-port="$PORT" \
-      --no-first-run --no-default-browser-check ${url:+"$url"}
+      --no-first-run --no-default-browser-check ${headless:+--headless=new} ${url:+"$url"}
     for _ in $(seq 40); do up && break; sleep 0.5; done
     up || { echo "Chrome did not open its debug port within 20 s" >&2; exit 1; }
     echo "ready: $(curl -fsS "$BASE/json/version" | python3 -c 'import json,sys; print(json.load(sys.stdin)["Browser"])') on $BASE"
+    [ "$throwaway" = 1 ] && echo "throwaway profile $PROFILE; target it with AGENT_BROWSER_PORT=$PORT; remove it with: AGENT_BROWSER_PORT=$PORT agent-browser stop --throwaway"
     tabs ;;
   status)
-    if up; then echo "running on $BASE (pid $(main_pid))"; tabs; else echo "not running"; fi ;;
+    if up; then echo "running on $BASE (pid $(main_pid), profile $PROFILE)"; tabs; else echo "not running (port $PORT, profile $PROFILE)"; fi ;;
   wait)
     pat="${1:?usage: agent-browser wait <url-regex> [seconds]}"; limit="${2:-900}"
     end=$((SECONDS + limit))
@@ -62,13 +106,24 @@ case "$cmd" in
     done
     echo "timed out after ${limit}s waiting for a tab matching: $pat"; up && tabs; exit 1 ;;
   stop)
-    pid="$(main_pid)"; [ -z "$pid" ] && { echo "not running"; exit 0; }
-    kill -TERM "$pid"; for _ in $(seq 20); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
-    echo "stopped" ;;
-  help) sed -n '2,15p' "$0"; echo; exec node "$(dirname "$0")/agent-browser-cdp.mjs" help ;;
-  tabs|use|new|close|goto|snapshot|click|type|select|press|scroll|wait-text|screenshot|eval)
+    if [ "${1:-}" = "--throwaway" ]; then PORT="${AGENT_BROWSER_PORT:-${AGENT_BROWSER_THROWAWAY_PORT:-9224}}"; derive
+      [ -f "$TFILE" ] || { echo "no throwaway Chrome on port $PORT"; exit 0; }; fi
+    stop_driver; rm -f "$SUPPORT/passkeys-$PORT"
+    pid="$(main_pid)"
+    if [ -n "$pid" ]; then
+      kill -TERM "$pid"; for _ in $(seq 20); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+      echo "stopped"
+    else echo "not running"; fi
+    if [ "${1:-}" = "--throwaway" ]; then
+      case "$PROFILE" in */agent-browser-throwaway.*) sleep 1; rm -rf "$PROFILE" || { sleep 2; rm -rf "$PROFILE"; }
+        rm -f "$TFILE"; echo "deleted $PROFILE" ;; *) echo "refusing to delete unexpected profile path $PROFILE" >&2; exit 1 ;; esac
+    fi ;;
+  help) sed -n '2,/^set -euo/p' "$0" | sed '$d'; echo; exec node "$(dirname "$0")/agent-browser-cdp.mjs" help ;;
+  tabs|use|new|close|goto|snapshot|click|type|select|press|scroll|wait-text|screenshot|eval|context|passkey)
     up || { echo "agent browser is not running: agent-browser start" >&2; exit 2; }
     export AGENT_BROWSER_PORT="$PORT"
+    case "$cmd" in context|passkey) ensure_driver ;; esac
+    export AGENT_BROWSER_DRIVER_PORT="$DPORT"
     exec node "$(dirname "$0")/agent-browser-cdp.mjs" "$cmd" "$@" ;;
-  *) sed -n '2,15p' "$0"; exit 2 ;;
+  *) sed -n '2,/^set -euo/p' "$0" | sed '$d'; exit 2 ;;
 esac
