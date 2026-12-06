@@ -11,6 +11,8 @@ Skipped lines: the `Next:` line (a summary), hand-overs, code and quotes.
 """
 import json, re, sys
 
+FOCUS = 'Lashaw uses focus mode and sees only your final message, so the reply you end with next must be your complete answer: restate everything from the blocked reply (findings, answers, links, hand-overs), not just a note about this check.'
+
 # A line that defers work until something else happens.
 DEFER = [
     r"\b(?:starts?|begins?|kicks? off|launch(?:es)?|spawns?|runs?|goes|go)\b[^.\n]{0,40}\b(?:after|once|when|as soon as)\b",
@@ -60,6 +62,6 @@ def main():
             "now everything that isn't truly blocked. For each item, check whether it really needs "
             "the other thing's output, files or state. If it doesn't, start it now (in parallel, in "
             "this turn). If it does, name the blocker in that line (\"blocked by: the deploy, which "
-            "the live check reads\"). Then end again; this check runs once per stop."}))
+            "the live check reads\"). Then end again; this check runs once per stop. " + FOCUS}))
 
 main()

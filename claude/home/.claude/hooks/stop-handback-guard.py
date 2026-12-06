@@ -9,6 +9,8 @@ A real hand-over (`**Your turn**`, `Still waiting on you`) and a `Next:` line ar
 """
 import json, re, sys
 
+FOCUS = 'Lashaw uses focus mode and sees only your final message, so the reply you end with next must be your complete answer: restate everything from the blocked reply (findings, answers, links, hand-overs), not just a note about this check.'
+
 PATTERNS = [
     r"\b(?:do you )?want me to\b[^.?!\n]*\?",
     r"\bwould you like me to\b",
@@ -49,7 +51,7 @@ def main():
                 "rule: finish the goal, never end with an offer or a to-do list for them. If the step is in "
                 "scope, do it now. If it truly needs Lashaw (a decision reserved to them, something "
                 "destructive or irreversible, or a real permission block), say which in one line and end "
-                "again; this check runs once per stop."}))
+                "again; this check runs once per stop. " + FOCUS}))
             return
 
 main()
