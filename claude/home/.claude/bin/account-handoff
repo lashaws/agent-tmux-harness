@@ -111,28 +111,31 @@ def is_usage_limit(p):
 
 
 def parse_reset(p):
-    """(window, reset_epoch or None) from last_assistant_message."""
+    """(window, reset_epoch or None, why) from last_assistant_message."""
     text = p.get("last_assistant_message") or ""
     win = "5h" if re.search(r"5[- ]hour|five[- ]hour", text, re.I) else "7d"
-    m = re.search(r"resets (?:(?:(\w+) )?(?:(\w{3})\w* (\d{1,2}),? )?)?(\d{1,2})(?::(\d\d))?\s*([ap]m) \(([\w/+-]+)\)", text, re.I)
+    w = re.search(r"hit your (.*?) limit", text, re.I)
+    why = (w.group(1) + " limit") if w else "limit"
+    m = re.search(r"resets (?:([A-Za-z]{3,9})(?:\s+(\d{1,2}))?,?\s+(?:at\s+)?)?(\d{1,2})(?::(\d\d))?\s*([ap]m)\s*\(([\w/+-]+)\)", text, re.I)
     if not m:
-        return win, None
-    wd, mon, day, hh, mm, ap, tz = m.groups()
+        return win, None, why
+    word, day, hh, mm, ap, tz = m.groups()
     try:
-        zone = ZoneInfo(tz)
-        now = datetime.now(zone)
-        hour = int(hh) % 12 + (12 if ap.lower() == "pm" else 0)
-        t = now.replace(hour=hour, minute=int(mm or 0), second=0, microsecond=0)
-        if mon and day:
-            t = t.replace(month=datetime.strptime(mon, "%b").month, day=int(day))
-        if wd and not mon:
-            while t <= now or t.strftime("%a").lower() != wd[:3].lower():
+        now = datetime.now(ZoneInfo(tz))
+        t = now.replace(hour=int(hh) % 12 + (12 if ap.lower() == "pm" else 0), minute=int(mm or 0), second=0, microsecond=0)
+        if word and day:  # "Dec 10 at 8:19am"
+            t = t.replace(month=datetime.strptime(word[:3], "%b").month, day=int(day))
+            if t <= now:
+                t = t.replace(year=t.year + 1)
+        elif word:  # "Thu at 2pm"
+            wd = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"].index(word[:3].lower())
+            while t <= now or t.weekday() != wd:
                 t += timedelta(days=1)
-        while t <= now:
-            t = t.replace(year=t.year + 1) if mon and day else t + timedelta(days=1)
+        elif t <= now:
+            t += timedelta(days=1)
     except ValueError:
-        return win, None
-    return win, int(t.timestamp())
+        return win, None, why
+    return win, int(t.timestamp()), why
 
 
 def skip_work(p):
@@ -203,8 +206,8 @@ def hook():
         return  # unlisted account: not ours to rotate
     now = time.time()
     sid = p["session_id"]
-    win, reset = parse_reset(p)
-    cmd = [os.path.join(BIN, "claude-account"), "limited", cur, win] + ([str(reset)] if reset else [])
+    win, reset, why = parse_reset(p)
+    cmd = [os.path.join(BIN, "claude-account"), "limited", cur, win, str(reset or ""), why]
     res = subprocess.run(cmd, capture_output=True, text=True, check=True)
     log("%s marked limited (%s window, reset %s)%s" % (cur, win, denver(reset) if reset else "unparsed",
                                                       "; " + res.stderr.strip() if res.stderr.strip() else ""))
@@ -278,6 +281,9 @@ def worker(job):
     def picker(t):
         return "belongs to another account" in t or "Copy this session" in t
 
+    def submitted(t):  # the continue prompt echoed as a user turn: Esc worked, even if a new limit dialog follows
+        return ("\u276f " + prompt[:40]) in t
+
     sent_esc = False
     deadline = time.time() + 20
     while time.time() < deadline:
@@ -287,6 +293,8 @@ def worker(job):
             notify(pane, "account handoff: choose Copy / Change login / Exit in this pane "
                          "(copying shares this session's history with %s's org)" % job["to"])
             return
+        if sent_esc and submitted(t):
+            break
         if limit_dialog(t):
             if sent_esc:
                 time.sleep(1)
@@ -299,7 +307,8 @@ def worker(job):
         if sent_esc:
             break
         time.sleep(1)
-    if sent_esc and limit_dialog(screen()):
+    t = screen()
+    if sent_esc and limit_dialog(t) and not submitted(t):
         msg = "limit dialog still visible in pane %s after Escape" % pane
         log("FAIL " + msg)
         notify(pane, "account handoff failed: " + msg)

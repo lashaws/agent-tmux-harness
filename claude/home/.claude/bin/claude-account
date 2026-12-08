@@ -10,9 +10,11 @@
   claude-account link [name]  symlink the shared harness into non-default config dirs
   claude-account record       status-line JSON on stdin -> usage record (silent)
   claude-account current      account name for $CLAUDE_CONFIG_DIR (empty if unlisted)
-  claude-account limited <name> <5h|7d> [reset_epoch]
-                              mark that window 100% used (account-handoff calls this); reset
-                              defaults to the recorded future reset, else now+1h (stderr note)
+  claude-account limited <name> <5h|7d> [reset_epoch] [why]
+                              mark the account blocked until reset (account-handoff calls this):
+                              window -> 100% plus blocked_until/blocked_why, which `record` keeps
+                              while in the future; reset defaults to the recorded future reset,
+                              else now+1h (stderr note)
   claude-account login <name> [args]   claude auth login for that account
 
 Accounts: ~/.claude/local/accounts.tsv, `name<TAB>config_dir[<TAB>manual]`, first = default
@@ -145,6 +147,8 @@ def windows(rec, now):
         if reset is not None and reset <= now:
             pct = 0
         out.append((label, float(pct), reset))
+    if (rec.get("blocked_until") or 0) > now:  # explicit limit mark (see cmd_limited); survives `record`
+        out.append(("blocked", 100.0, rec["blocked_until"]))
     return out
 
 
@@ -255,6 +259,9 @@ def cmd_status(accts):
         if rec:
             parts = []
             for label, pct, reset in windows(rec, now):
+                if label == "blocked":
+                    parts.append("blocked until %s (%s)" % (fmt_time(reset), rec.get("blocked_why") or "limit"))
+                    continue
                 parts.append("%s %d%%%s" % (label, round(pct), " (resets %s)" % fmt_time(reset) if reset else ""))
             u = ", ".join(parts) + " [%s ago]" % age(now - rec.get("ts", now))
         else:
@@ -278,6 +285,9 @@ def cmd_record():
         f, s = rl.get("five_hour") or {}, rl.get("seven_day") or {}
         rec = {"h5": f.get("used_percentage"), "h5_reset": f.get("resets_at"),
                "d7": s.get("used_percentage"), "d7_reset": s.get("resets_at"), "ts": int(time.time())}
+        old = usage(cur) or {}
+        if (old.get("blocked_until") or 0) > time.time():
+            rec["blocked_until"], rec["blocked_why"] = old["blocked_until"], old.get("blocked_why")
         atomic(os.path.join(STATE, "usage-%s.json" % cur), json.dumps(rec))
     except Exception:
         pass
@@ -285,12 +295,12 @@ def cmd_record():
 
 def cmd_limited(accts, args):
     if len(args) < 2 or args[1] not in ("5h", "7d") or not find(accts, args[0]):
-        sys.exit("claude-account: limited <name> <5h|7d> [reset_epoch]; names: " + " ".join(n for n, _ in accts))
+        sys.exit("claude-account: limited <name> <5h|7d> [reset_epoch] [why]; names: " + " ".join(n for n, _ in accts))
     name, _ = find(accts, args[0])
     key = "h5" if args[1] == "5h" else "d7"
     now = time.time()
     rec = usage(name) or {}
-    if len(args) > 2:
+    if len(args) > 2 and args[2]:
         reset = int(float(args[2]))
     elif (rec.get(key + "_reset") or 0) > now:
         reset = rec[key + "_reset"]
@@ -299,6 +309,8 @@ def cmd_limited(accts, args):
         sys.stderr.write("claude-account: reset unknown; assumed 1h\n")
     rec[key] = 100
     rec[key + "_reset"] = reset
+    rec["blocked_until"] = reset
+    rec["blocked_why"] = args[3] if len(args) > 3 else {"5h": "5-hour limit", "7d": "7-day limit"}[args[1]]
     rec["ts"] = int(now)
     atomic(os.path.join(STATE, "usage-%s.json" % name), json.dumps(rec))
 
