@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+"""Move a tmux Claude Code session to the next account when its account hits the usage limit.
+
+  account-handoff hook        StopFailure hook: JSON on stdin; returns fast, spawns the worker
+  account-handoff worker JSON internal: stop claude in its pane, resume the session on the next account
+
+Skips (exit 0) unless: error is the subscription usage limit, not ~/work, TMUX_PANE set, interactive
+claude ancestor found, account listed. Marks the account limited (claude-account limited), picks the
+next one with claude-account's logic, then SIGTERMs claude and types `claude --resume <id> '<prompt>'`
+into the pane. Log: ~/.claude/logs/account-handoff.log (America/Denver).
+Env: CLAUDE_ACCOUNT_STATE, CLAUDE_ACCOUNT_TSV (as claude-account), CLAUDE_ACCOUNT_THRESHOLD,
+CLAUDE_ACCOUNT_HANDOFF_LOG (log path).
+"""
+import ctypes
+import ctypes.util
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shlex
+import signal
+import struct
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+HOME = os.path.expanduser("~")
+BIN = os.path.join(HOME, ".claude", "bin")
+LOG = os.environ.get("CLAUDE_ACCOUNT_HANDOFF_LOG") or os.path.join(HOME, ".claude", "logs", "account-handoff.log")
+DENVER = ZoneInfo("America/Denver")
+LOOP_SECS = 180
+SHELLS = {"zsh", "bash", "fish", "sh"}
+KEEP_VALUE = {"--model", "--permission-mode", "--effort", "--add-dir"}
+KEEP_BOOL = {"--dangerously-skip-permissions"}
+
+
+def load_ca():
+    loader = importlib.machinery.SourceFileLoader("claude_account", os.path.join(BIN, "claude-account"))
+    spec = importlib.util.spec_from_loader("claude_account", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+ca = load_ca()
+
+
+def denver(ts):
+    return datetime.fromtimestamp(ts, DENVER).strftime("%Y-%m-%d %H:%M:%S %Z")
+
+
+def log(msg):
+    os.makedirs(os.path.dirname(LOG), exist_ok=True)
+    with open(LOG, "a") as f:
+        f.write("%s %s\n" % (denver(time.time()), msg))
+
+
+def tmux(*args):
+    return subprocess.run(["tmux"] + list(args), capture_output=True, text=True, check=True).stdout.strip()
+
+
+def notify(pane, msg):
+    tmux("display-message", "-t", pane, msg)
+
+
+def pane_cmd(pane):
+    return tmux("display", "-p", "-t", pane, "#{pane_current_command}")
+
+
+def proc_argv(pid):
+    """Real argv via sysctl KERN_PROCARGS2 (ps shows only the retitled command on macOS)."""
+    libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+    mib = (ctypes.c_int * 3)(1, 49, pid)
+    size = ctypes.c_size_t(0)
+    if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0:
+        raise OSError(ctypes.get_errno(), "sysctl procargs size failed for pid %d" % pid)
+    buf = ctypes.create_string_buffer(size.value)
+    if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+        raise OSError(ctypes.get_errno(), "sysctl procargs failed for pid %d" % pid)
+    raw = buf.raw[:size.value]
+    argc = struct.unpack("i", raw[:4])[0]
+    parts = raw[4:].split(b"\0")
+    i = 1
+    while i < len(parts) and parts[i] == b"":
+        i += 1
+    return [x.decode() for x in parts[i:i + argc]]
+
+
+def claude_ancestor():
+    pid = os.getppid()
+    for _ in range(12):
+        out = subprocess.run(["ps", "-o", "ppid=,comm=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+        if not out:
+            return None
+        ppid, comm = out.split(None, 1)
+        if os.path.basename(comm) == "claude":
+            return pid
+        pid = int(ppid)
+        if pid <= 1:
+            return None
+    return None
+
+
+def is_usage_limit(p):
+    # Captured payload: error "rate_limit" covers every 429; the subscription limit is the one whose
+    # last_assistant_message reads "You've hit your 5-hour limit \u00b7 resets 10:06am (America/Denver)".
+    return p.get("error") == "rate_limit" and bool(re.search(r"hit your .*limit", p.get("last_assistant_message") or "", re.I))
+
+
+def parse_reset(p):
+    """(window, reset_epoch or None) from last_assistant_message."""
+    text = p.get("last_assistant_message") or ""
+    win = "5h" if re.search(r"5[- ]hour|five[- ]hour", text, re.I) else "7d"
+    m = re.search(r"resets (?:(?:(\w+) )?(?:(\w{3})\w* (\d{1,2}),? )?)?(\d{1,2})(?::(\d\d))?\s*([ap]m) \(([\w/+-]+)\)", text, re.I)
+    if not m:
+        return win, None
+    wd, mon, day, hh, mm, ap, tz = m.groups()
+    try:
+        zone = ZoneInfo(tz)
+        now = datetime.now(zone)
+        hour = int(hh) % 12 + (12 if ap.lower() == "pm" else 0)
+        t = now.replace(hour=hour, minute=int(mm or 0), second=0, microsecond=0)
+        if mon and day:
+            t = t.replace(month=datetime.strptime(mon, "%b").month, day=int(day))
+        if wd and not mon:
+            while t <= now or t.strftime("%a").lower() != wd[:3].lower():
+                t += timedelta(days=1)
+        while t <= now:
+            t = t.replace(year=t.year + 1) if mon and day else t + timedelta(days=1)
+    except ValueError:
+        return win, None
+    return win, int(t.timestamp())
+
+
+def skip_work(p):
+    d = os.path.realpath(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude"))
+    cwd = os.path.realpath(p.get("cwd") or os.getcwd())
+    w = os.path.realpath(os.path.join(HOME, "work"))
+    return d == os.path.realpath(os.path.join(HOME, ".claude-work")) or cwd == w or cwd.startswith(w + os.sep)
+
+
+def carried_flags(argv):
+    keep, dropped, i = [], [], 1
+    while i < len(argv):
+        a = argv[i]
+        flag, eq, val = a.partition("=")
+        if flag in KEEP_VALUE:
+            if eq:
+                keep += [flag, val]
+            elif i + 1 < len(argv):
+                keep += [a, argv[i + 1]]
+                i += 1
+        elif a in KEEP_BOOL:
+            keep.append(a)
+        else:
+            dropped.append(a)
+        i += 1
+    return keep, dropped
+
+
+def handoff_state_path():
+    return os.path.join(ca.STATE, "handoff.json")
+
+
+def recent_handoff(sid, now):
+    try:
+        return now - json.load(open(handoff_state_path())).get(sid, 0) < LOOP_SECS
+    except (OSError, ValueError):
+        return False
+
+
+def record_handoff(sid, now):
+    try:
+        d = json.load(open(handoff_state_path()))
+    except (OSError, ValueError):
+        d = {}
+    d = {k: v for k, v in d.items() if now - v < 86400}
+    d[sid] = now
+    ca.atomic(handoff_state_path(), json.dumps(d))
+
+
+def hook():
+    p = json.load(sys.stdin)
+    if not is_usage_limit(p):
+        return  # not the subscription usage limit (transient 429, overload, auth, billing): leave to Claude
+    if skip_work(p):
+        return  # ~/work uses its own account, never rotated
+    pane = os.environ.get("TMUX_PANE")
+    if not pane:
+        return  # no tmux pane to relaunch into
+    pid = claude_ancestor()
+    if not pid:
+        return  # not run from an interactive claude process we can find
+    argv = proc_argv(pid)
+    if "-p" in argv or "--print" in argv:
+        return  # headless run: no pane session to resume
+    accts = ca.accounts()
+    cur = ca.current_name(accts)
+    if not cur:
+        return  # unlisted account: not ours to rotate
+    now = time.time()
+    sid = p["session_id"]
+    win, reset = parse_reset(p)
+    cmd = [os.path.join(BIN, "claude-account"), "limited", cur, win] + ([str(reset)] if reset else [])
+    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    log("%s marked limited (%s window, reset %s)%s" % (cur, win, denver(reset) if reset else "unparsed",
+                                                      "; " + res.stderr.strip() if res.stderr.strip() else ""))
+    if recent_handoff(sid, now):
+        log("loop guard: session %s already handed off in the last %ds; not relaunching" % (sid, LOOP_SECS))
+        notify(pane, "account handoff: session already handed off in the last 3 minutes; not relaunching")
+        return
+    sel, _ = ca.selected(accts)
+    thr = float(os.environ.get("CLAUDE_ACCOUNT_THRESHOLD", "90"))
+    over = sel is None or any(w[1] >= thr for w in ca.windows(ca.usage(sel[0]) or {}, now))
+    if sel is None or over or sel[0] == cur:
+        resets = [w[2] for n, _ in accts if n not in ca.MANUAL for w in ca.windows(ca.usage(n) or {}, now) if w[1] >= thr and w[2]]
+        when = denver(min(resets)) if resets else "unknown"
+        log("all accounts at limit (or selection stayed on %s); earliest reset %s" % (cur, when))
+        notify(pane, "account handoff: all accounts at limit; earliest reset %s" % when)
+        return
+    record_handoff(sid, now)
+    job = {"pane": pane, "pid": pid, "sid": sid, "argv": argv, "from": cur, "to": sel[0]}
+    with open(LOG, "a") as out:
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "worker", json.dumps(job)],
+                         stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
+    log("handoff queued: %s -> %s pane %s session %s" % (cur, sel[0], pane, sid))
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def worker(job):
+    pane, pid, sid = job["pane"], job["pid"], job["sid"]
+    log("worker: %s -> %s, SIGTERM claude pid %d" % (job["from"], job["to"], pid))
+    time.sleep(2)
+    os.kill(pid, signal.SIGTERM)
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        if not pid_alive(pid) and pane_cmd(pane) in SHELLS:
+            break
+        time.sleep(0.25)
+    else:
+        msg = "claude pid %d / pane %s did not return to a shell within 15s; not relaunching" % (pid, pane)
+        log("FAIL " + msg)
+        notify(pane, "account handoff failed: " + msg)
+        sys.exit(1)
+    keep, dropped = carried_flags(job["argv"])
+    if dropped:
+        log("dropped from original argv: %s" % " ".join(dropped))
+    prompt = ("The %s account hit its usage limit, so this session was resumed on %s. "
+              "Continue the task from where you left off." % (job["from"], job["to"]))
+    line = " ".join(["claude", "--resume", shlex.quote(sid)] + [shlex.quote(a) for a in keep] + [shlex.quote(prompt)])
+    tmux("send-keys", "-t", pane, "-l", line)
+    tmux("send-keys", "-t", pane, "Enter")
+    time.sleep(6)
+    after = pane_cmd(pane)
+    if after in SHELLS:
+        msg = "pane %s still at a shell (%s) after relaunch" % (pane, after)
+        log("FAIL " + msg)
+        notify(pane, "account handoff failed: " + msg)
+        sys.exit(1)
+    # The resumed session can open a restored limit dialog (needs Esc) or the account-switch picker
+    # (a data-sharing consent: never answered here).
+    def screen():
+        return tmux("capture-pane", "-p", "-t", pane)
+
+    def limit_dialog(t):
+        return "What do you want to do?" in t and "Stop and wait for limit to reset" in t
+
+    def picker(t):
+        return "belongs to another account" in t or "Copy this session" in t
+
+    sent_esc = False
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        t = screen()
+        if picker(t):
+            log("account-switch picker visible in pane %s; sent nothing (consent is the user's)" % pane)
+            notify(pane, "account handoff: choose Copy / Change login / Exit in this pane "
+                         "(copying shares this session's history with %s's org)" % job["to"])
+            return
+        if limit_dialog(t):
+            if sent_esc:
+                time.sleep(1)
+                continue
+            tmux("send-keys", "-t", pane, "Escape")
+            sent_esc = True
+            log("limit dialog visible in pane %s; sent Escape" % pane)
+            time.sleep(1.5)
+            continue
+        if sent_esc:
+            break
+        time.sleep(1)
+    if sent_esc and limit_dialog(screen()):
+        msg = "limit dialog still visible in pane %s after Escape" % pane
+        log("FAIL " + msg)
+        notify(pane, "account handoff failed: " + msg)
+        sys.exit(1)
+    log("OK relaunched in pane %s: %s" % (pane, line))
+    notify(pane, "account handoff: %s \u2192 %s" % (job["from"], job["to"]))
+
+
+def main():
+    a = sys.argv[1:]
+    if a[:1] == ["hook"]:
+        return hook()
+    if a[:1] == ["worker"] and len(a) == 2:
+        return worker(json.loads(a[1]))
+    sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()

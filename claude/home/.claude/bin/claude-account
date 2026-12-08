@@ -10,12 +10,17 @@
   claude-account link [name]  symlink the shared harness into non-default config dirs
   claude-account record       status-line JSON on stdin -> usage record (silent)
   claude-account current      account name for $CLAUDE_CONFIG_DIR (empty if unlisted)
+  claude-account limited <name> <5h|7d> [reset_epoch]
+                              mark that window 100% used (account-handoff calls this); reset
+                              defaults to the recorded future reset, else now+1h (stderr note)
   claude-account login <name> [args]   claude auth login for that account
 
 Accounts: ~/.claude/local/accounts.tsv, `name<TAB>config_dir[<TAB>manual]`, first = default
 (its CLAUDE_CONFIG_DIR must stay unset). `manual` accounts are used only when pinned or named,
 never picked by auto rotation. Env: CLAUDE_ACCOUNT (one-off override),
-CLAUDE_ACCOUNT_THRESHOLD (percent, default 90).
+CLAUDE_ACCOUNT_THRESHOLD (percent, default 90), CLAUDE_ACCOUNT_STATE (state dir, default
+~/.claude/state/claude-account), CLAUDE_ACCOUNT_TSV (accounts file, default
+~/.claude/local/accounts.tsv); the last two let tests avoid touching real state.
 """
 import fnmatch
 import json
@@ -26,9 +31,9 @@ import time
 
 HOME = os.path.expanduser("~")
 BASE = os.path.join(HOME, ".claude")
-STATE = os.path.join(BASE, "state", "claude-account")
+STATE = os.environ.get("CLAUDE_ACCOUNT_STATE") or os.path.join(BASE, "state", "claude-account")
 MODE = os.path.join(STATE, "mode")
-TSV = os.path.join(BASE, "local", "accounts.tsv")
+TSV = os.environ.get("CLAUDE_ACCOUNT_TSV") or os.path.join(BASE, "local", "accounts.tsv")
 
 DENY = [".claude.json*", ".credentials.json", "policy-limits.json*", "remote-settings.json*",
         "cache", "statsig", "telemetry", "daemon", "daemon.log", "debug", "stats-cache.json",
@@ -278,6 +283,26 @@ def cmd_record():
         pass
 
 
+def cmd_limited(accts, args):
+    if len(args) < 2 or args[1] not in ("5h", "7d") or not find(accts, args[0]):
+        sys.exit("claude-account: limited <name> <5h|7d> [reset_epoch]; names: " + " ".join(n for n, _ in accts))
+    name, _ = find(accts, args[0])
+    key = "h5" if args[1] == "5h" else "d7"
+    now = time.time()
+    rec = usage(name) or {}
+    if len(args) > 2:
+        reset = int(float(args[2]))
+    elif (rec.get(key + "_reset") or 0) > now:
+        reset = rec[key + "_reset"]
+    else:
+        reset = int(now) + 3600
+        sys.stderr.write("claude-account: reset unknown; assumed 1h\n")
+    rec[key] = 100
+    rec[key + "_reset"] = reset
+    rec["ts"] = int(now)
+    atomic(os.path.join(STATE, "usage-%s.json" % name), json.dumps(rec))
+
+
 def current_name(accts):
     d = real(os.environ.get("CLAUDE_CONFIG_DIR") or BASE)
     for n, ad in accts:
@@ -286,7 +311,7 @@ def current_name(accts):
     return ""
 
 
-SUBS = {"record", "pick", "current", "status", "link", "use", "auto", "next", "login"}
+SUBS = {"record", "pick", "current", "limited", "status", "link", "use", "auto", "next", "login"}
 
 
 def main():
@@ -297,6 +322,8 @@ def main():
         return cmd_record()
     if cmd == "pick":
         return cmd_pick(accts)
+    if cmd == "limited":
+        return cmd_limited(accts, a[1:])
     if cmd == "current":
         print(current_name(accts))
     elif cmd == "status":
