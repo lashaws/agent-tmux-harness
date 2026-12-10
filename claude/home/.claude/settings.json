@@ -153,11 +153,6 @@
         "hooks": [
           {
             "type": "command",
-            "command": "$HOME/.claude/bin/session-state threads",
-            "timeout": 5
-          },
-          {
-            "type": "command",
             "command": "$HOME/.claude/bin/orphan-reap --quiet >/dev/null 2>&1 &"
           }
         ]

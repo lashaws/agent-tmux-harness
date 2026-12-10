@@ -41,9 +41,7 @@ curator gates, egress rules and clinical-scope rules.
   end the in-session watcher.
 - **Sleep mode** is Lashaw's `/sleep` (a time, or none for "when every session is done"). A hook then injects
   the away rules and the T-20 wrap-up warning into every live session; follow them. Never start it yourself.
-- **Recent sessions** in the project are recapped at session start, to Lashaw and to you, one line
-  each (unfinished first, then the last finished ones). Open one only when Lashaw's prompt
-  continues it; otherwise ignore the list. End a reply that leaves work open with a `Next:` line.
+- **End a reply that leaves work open with a `Next:` line.**
 - **Reserved decisions** (the shared "stop only for" rule) include, in life-wiki: egress,
   scope, spend tier, git-history rewrite and `curator-gate` items.
 - **End when it's done.** No "next steps", "you might also" or "one more thing" by default. If
