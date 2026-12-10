@@ -25,7 +25,7 @@
                           previous turn ended ⏳ or 👤 (a task-notification turn counts). An ordinary
                           turn that ends done stays silent; notify-input-needed covers that.
   session-state prompt    UserPromptSubmit hook: marks the session working.
-  session-state threads   SessionStart hook (startup only): recaps recent sessions in this project (git repo
+  session-state threads   Run by hand (no longer a SessionStart hook, 2026-12-10): recaps recent sessions in this project (git repo
                           root, else the cwd) to Lashaw (systemMessage) and the model (additionalContext):
                           unfinished ones first (open Your-turn items, still running, closed mid-run), then
                           the last finished ones to fill 8 lines (at least 3), last 7 days. `stop` writes each session's
