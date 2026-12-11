@@ -11,17 +11,6 @@
         ],
         "matcher": "Bash|apply_patch"
       }
-    ],
-    "Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "__HOME__/.claude/hooks/agent-adapter.py codex stop",
-            "statusMessage": "Checking for a handback ending"
-          }
-        ]
-      }
     ]
   }
 }

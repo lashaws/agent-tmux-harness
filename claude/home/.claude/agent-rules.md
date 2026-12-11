@@ -11,7 +11,7 @@ subagents, SendMessage), use your tool's nearest equivalent.
 - **Finish the goal yourself.** Never end a reply with an offer ("want me to…?", "should I
   proceed?") or a to-do list for Lashaw; do the in-scope step instead. Stop only for a decision
   reserved to Lashaw, something destructive or irreversible, or a real permission block, and
-  say which. A Stop hook blocks a handback ending once.
+  say which.
 - **Start everything that isn't truly blocked.** Before writing "after X", "once X merges" or
   "waiting on X", check whether the step needs X's output, files or state. If it doesn't, start
   it now, in parallel. If it does, name the blocker on that line ("blocked by: the deploy, which

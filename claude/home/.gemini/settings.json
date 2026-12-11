@@ -20,18 +20,6 @@
         ],
         "matcher": "run_shell_command|write_file|replace"
       }
-    ],
-    "AfterAgent": [
-      {
-        "hooks": [
-          {
-            "name": "handback-guard",
-            "type": "command",
-            "command": "__HOME__/.claude/hooks/agent-adapter.py gemini stop",
-            "timeout": 30000
-          }
-        ]
-      }
     ]
   }
 }

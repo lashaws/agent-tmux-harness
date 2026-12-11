@@ -73,11 +73,6 @@
           },
           {
             "type": "command",
-            "command": "$HOME/.claude/hooks/stop-handback-guard.py",
-            "timeout": 5
-          },
-          {
-            "type": "command",
             "command": "$HOME/.claude/hooks/stop-defer-guard.py",
             "timeout": 5
           },
@@ -122,6 +117,16 @@
       }
     ],
     "PreToolUse": [
+      {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$HOME/.claude/hooks/notify-input-needed.sh",
+            "timeout": 10
+          }
+        ]
+      },
       {
         "matcher": "Bash|Edit|Write|MultiEdit",
         "hooks": [

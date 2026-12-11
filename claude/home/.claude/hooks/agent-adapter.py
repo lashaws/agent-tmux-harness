@@ -15,7 +15,7 @@ import json, os, re, subprocess, sys
 
 H = os.path.expanduser("~/.claude/hooks")
 PRE = [[f"{H}/guard-instruction-size.py"], [f"{H}/local-layer.sh", "pre-tool-use"]]
-STOP = [[f"{H}/stop-handback-guard.py"]]
+STOP = []  # the handback guard was retired 2026-12-10; Codex and Gemini no longer call `stop`
 
 def patch_to_claude(patch):
     """Codex apply_patch text -> list of Claude-shaped Write/MultiEdit tool calls."""
