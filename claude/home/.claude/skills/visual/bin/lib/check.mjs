@@ -60,7 +60,9 @@ function audit() {
       }
     }
     const labels = [...fig.querySelectorAll('svg text')].filter((t) => t.textContent.trim()).length;
-    if (labels >= 12 && !fig.querySelector('svg path,svg polyline,svg polygon,svg ellipse,svg image,svg use,svg line:not(.vz-axis)')) {
+    // Bars and dots drawn with a data fill (vz-fill-*) are data marks too, as the bar/stacked/dumbbell form rule
+    // above assumes; plain rects (cell backgrounds) and .vz-box nodes are not.
+    if (labels >= 12 && !fig.querySelector('svg path,svg polyline,svg polygon,svg ellipse,svg image,svg use,svg line:not(.vz-axis),svg rect[class*="vz-fill"],svg circle[class*="vz-fill"]')) {
       out.push(['svg-table', `${n} draws a table in SVG (${labels} labels, no data marks); use table.vz-table`]);
     }
     fig.querySelectorAll('svg.vz-stage').forEach((s) => {
