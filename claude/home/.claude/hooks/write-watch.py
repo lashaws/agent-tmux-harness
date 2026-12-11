@@ -45,12 +45,13 @@ def run(data: dict) -> None:
         ss.ww_expire(data)
     if event == "PreToolUse" and not ss.is_read_only(cmd):
         t0 = time.time_ns()
-        tops = ss.ww_repos(cmd, cwd)
+        tops = ss.ww_repos(cmd, cwd, data)
         watch, roots = ss.ww_watch(data)  # non-git places (hooks, bin, skills, settings...) that a script may rewrite
-        if tops or roots:
+        snaps = [x for x in (ss.ww_snapshot(t, data) for t in tops) if x]  # a repo whose git timed out is skipped
+        if snaps or roots:
             meta = {"tool_use_id": tid, "agent": data.get("agent_id") or "main", "agent_type": data.get("agent_type") or "main", "cwd": cwd, "session": session, "t0": t0}
             snap.parent.mkdir(parents=True, exist_ok=True)
-            snap.write_text(json.dumps({"meta": meta, "repos": [ss.ww_snapshot(t) for t in tops], "watch": watch, "watch_roots": roots}))
+            snap.write_text(json.dumps({"meta": meta, "repos": snaps, "watch": watch, "watch_roots": roots}))
 
 
 def main() -> int:

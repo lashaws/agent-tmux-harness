@@ -8,6 +8,7 @@ stops the retries and is logged, the FAIL stands), or the same FAILURE twice (st
 CANT-RUN never blocks. Subagents are ignored. With stop_hook_active it only logs, never blocks.
 Fails open but loud (see session-state ta_run). Base dir: $TRY_AGAIN_HOME or ~/.claude.
 """
+import hashlib
 import json
 import os
 import re
@@ -22,6 +23,32 @@ MAX_ATTEMPTS = 3
 
 def signature(failure: str) -> str:
     return " ".join(re.sub(r"\d+", "", failure).split())
+
+
+def digest(path: str) -> str | None:
+    try:
+        return hashlib.sha256(Path(os.path.expanduser(path)).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def still_unverified(edits: list, last: dict | None) -> list:
+    """Edits written after the latest verifier launch (all of them with no verifier) that still need a check. Dropped: (a) a path whose bytes now
+    equal those of a path written this session and covered by a verifier launched after it (a verified file copied elsewhere); (b) a path that is
+    gone along with its parent directory (a removed worktree; an unresolved `$VAR`, `?` or relative path is kept). A file deleted inside a directory that still exists stays."""
+    cut = last["launch"] if last else -1
+    covered = {d for o, p in edits if o <= cut and (d := digest(p))}
+    out = []
+    for o, p in edits:
+        if o <= cut:
+            continue
+        q = os.path.expanduser(p)
+        if os.path.isabs(q) and "$" not in p and not os.path.exists(q) and not os.path.isdir(os.path.dirname(q)):
+            continue
+        if digest(p) in covered:
+            continue
+        out.append((o, p))
+    return out
 
 
 def run(data: dict) -> None:
@@ -67,7 +94,7 @@ def run(data: dict) -> None:
         last = vs[-1] if vs else None
         mainlike = t == "main"
         if mainlike:
-            un = [(o, p) for o, p in s["edits"] if not last or o > last["launch"]]
+            un = still_unverified(s["edits"], last)
             if un:  # code written after the latest check was launched (or with no check at all)
                 paths = list(dict.fromkeys(p for _, p in un))
                 ss.ta_once(f"main-unverified-{un[-1][0]}") and ss.ta_log(data, "main-unverified", agent=t, attempt=s["attempt"], paths=len(paths))

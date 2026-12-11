@@ -123,16 +123,6 @@
             "timeout": 10
           }
         ]
-      },
-      {
-        "matcher": "^implementer$",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "$HOME/.claude/hooks/implementer-try-again.py",
-            "timeout": 5
-          }
-        ]
       }
     ],
     "SessionStart": [

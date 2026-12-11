@@ -3,7 +3,7 @@
 Run: python3 -I ~/Dev/agent-tmux-harness/claude/tests/test_harness.py   (harness.sh capture runs it first)
 Everything happens in a throwaway config dir; the live ~/.claude and ~/.claude-work are never touched.
 """
-import json, os, subprocess, sys, tempfile, time
+import json, os, shutil, subprocess, sys, tempfile, time
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
@@ -225,8 +225,9 @@ hook = subprocess.run([str(B / "session-state"), "threads"], capture_output=True
 j = json.loads(hook.stdout or "{}")
 check("recap hook: shown to Lashaw and to the model", bool(j.get("systemMessage")) and "Open one only" in j["hookSpecificOutput"]["additionalContext"], True)
 
-# --- try-again loop: retry_state, implementer-try-again.py, retry-guard.py, try-again stats
+# --- try-again loop: retry_state, retry-guard.py, try-again stats
 H = B.parent / "hooks"
+WD = str(Path(__file__).resolve().parent)  # a real, non-temp dir: guard tests need their fake source paths to have an existing parent
 ta = tmp / "try-again-home"
 ta_env = {**os.environ, "TRY_AGAIN_HOME": str(ta), "TRY_AGAIN_BIN": str(B)}
 
@@ -286,25 +287,6 @@ rs = ss.retry_state(ta_tr("rs-3", IMPL + VER(1)))
 check("retry_state: running verifier has no verdict", rs["impl1"]["verifiers"][0]["verdict"], None)
 rs = ss.retry_state(ta_tr("rs-4", [a_agent("u1", "implementer", "x"), sync_res("u1", "implS", "ok\nSTATUS: not-done"), a_agent("v1", "verifier", "Retry-target: implS"), sync_res("v1", "verS", "VERDICT: CANT-RUN\nno db")]))
 check("retry_state: synchronous results", (rs["implS"]["statuses"], rs["implS"]["verifiers"][0]["verdict"]), (["not-done"], "CANT-RUN"))
-
-# implementer-try-again.py
-def sub_stop(msg, aid="impl-a", typ="implementer"):
-    return ta_hook("implementer-try-again.py", {"agent_id": aid, "agent_type": typ, "last_assistant_message": msg, "stop_hook_active": False, "session_id": "s1", "cwd": "/x/proj"})
-
-
-r1 = sub_stop("tried\nSTATUS: not-done")
-check("nudge: not-done blocks once", ("Not quite right" in json.loads(r1.stdout)["reason"], (ta / "state/try-again/nudged-impl-a").exists()), (True, True))
-check("nudge: second stop of the same agent passes", sub_stop("again\nSTATUS: not-done").stdout, "")
-check("nudge: outcome logged once", [e["status"] for e in ta_events() if e["event"] == "nudge-outcome"], ["not-done"])
-sub_stop("again\nSTATUS: not-done")
-check("nudge: outcome not repeated", len([e for e in ta_events() if e["event"] == "nudge-outcome"]), 1)
-check("nudge: missing STATUS blocks once", (bool(sub_stop("no status here", "impl-b").stdout.strip()), sub_stop("still none", "impl-b").stdout), (True, ""))
-sub_stop("fixed\nSTATUS: done", "impl-c")
-r = sub_stop("fixed\nSTATUS: done", "impl-d")
-check("nudge: done and blocked pass", (r.stdout, sub_stop("need a call\nSTATUS: blocked", "impl-e").stdout), ("", ""))
-check("nudge: rescued agent's outcome is logged", ([e["status"] for e in ta_events() if e["event"] == "nudge-outcome" and e["agent"] == "impl-b"]), ["none"])
-check("nudge: non-implementer passes", sub_stop("x\nSTATUS: not-done", "ver-z", "verifier").stdout, "")
-check("nudge: bad stdin fails open and loud", (lambda r: (r.returncode, r.stdout, r.stderr.startswith("try-again hook error:")))(subprocess.run([str(H / "implementer-try-again.py")], input="{nope", capture_output=True, text=True, env=ta_env)), (0, "", True))
 
 # retry-guard.py
 r, why = guard_blocks(ta_tr("g-fail", IMPL + VER(1) + [FAILN(1)]))
@@ -422,37 +404,6 @@ rs = ss.retry_state(ta_tr("ab-11", [a_agent("ub", "implementer", "x"), agent_res
                                     *hb("verB", "[harness: subagent output matched instruction-shaped pattern(s): x]\n\nVERDICT: FAIL\nFAILURE: boom")]))
 check("verdict found below a harness warning line", [(v["verdict"], v["failure"]) for v in rs["implB"]["verifiers"]], [("FAIL", "boom")])
 
-# stale hand-back: an earlier SubagentHandback followed by a plain final message
-def agent_tr(name, entries):
-    f = tmp / f"agent-{name}.jsonl"
-    f.write_text("".join(json.dumps(x) + "\n" for x in entries))
-    return str(f)
-
-
-HB_ENTRY = {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "hb", "name": "SubagentHandback", "input": {"message": "built it\n\nSTATUS: done"}}]}}
-stale = agent_tr("stale", [HB_ENTRY, {"type": "user", "message": {"content": "Try-again attempt 2 of 3: fix"}},
-                           {"type": "assistant", "message": {"content": [{"type": "text", "text": "still broken\n\nSTATUS: not-done"}]}}])
-r = ta_hook("implementer-try-again.py", {"agent_id": "impl-st", "agent_type": "implementer", "last_assistant_message": "still broken\n\nSTATUS: not-done", "stop_hook_active": False,
-                                         "session_id": "s1", "cwd": "/x/proj", "agent_transcript_path": stale})
-check("nudge: stale hand-back is ignored, final not-done nudges", "Not quite right" in (r.stdout or ""), True)
-check("handback_report: only when nothing follows it", (ss.handback_report(stale), ss.handback_report(agent_tr("fresh", [HB_ENTRY]))), ("", "built it\n\nSTATUS: done"))
-
-# nudge hook reads the SubagentHandback tool input from agent_transcript_path
-def handback_transcript(name, msg):
-    f = tmp / f"agent-{name}.jsonl"
-    f.write_text(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "hb", "name": "SubagentHandback", "input": {"message": msg}}]}}) + "\n")
-    return str(f)
-
-
-def hb_stop(name, msg, aid):
-    return ta_hook("implementer-try-again.py", {"agent_id": aid, "agent_type": "implementer", "last_assistant_message": "", "stop_hook_active": False, "session_id": "s1", "cwd": "/x/proj",
-                                                 "agent_transcript_path": handback_transcript(name, msg)})
-
-
-check("nudge: hand-back ending STATUS: done is not nudged", hb_stop("a", "built\nSTATUS: done", "impl-hb1").stdout, "")
-check("nudge: hand-back ending STATUS: not-done is nudged", "Not quite right" in (hb_stop("b", "stuck\nSTATUS: not-done", "impl-hb2").stdout or ""), True)
-check("nudge: hand-back with no STATUS is nudged", bool(hb_stop("c", "no status", "impl-hb3").stdout.strip()), True)
-
 # main-session code/UI edits and the pseudo-target `main`
 ED = lambda path: {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "ed" + path, "name": "Edit", "input": {"file_path": path, "old_string": "a", "new_string": "b"}}]}}
 WR = lambda path: {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "wr" + path, "name": "Write", "input": {"file_path": path, "content": "x"}}]}}
@@ -461,50 +412,50 @@ VM = lambda n: [a_agent(f"vm{n}", "verifier", "Retry-target: main"), agent_res(f
 FM = lambda n, line="boom": hb(f"verM{n}", f"VERDICT: FAIL\nFAILURE: {line}")
 PM = lambda n: hb(f"verM{n}", "VERDICT: PASS\nok")
 mg = lambda name, entries, **kw: guard_blocks(ta_tr(name, entries), **kw)[1]
-why = mg("m-1", [ED("/work/app/main.py"), WR("/work/app/b.py")]) or ""
+why = mg("m-1", [ED(WD + "/main.py"), WR(WD + "/b.py")]) or ""
 check("main: Edit/Write of code with no check blocks, names paths and Retry-target: main",
-      ("/work/app/main.py" in why, "/work/app/b.py" in why, "`Retry-target: main`" in why, "UI files" in why), (True, True, True, False))
-check("main: UI file adds the rendered-result requirement", "screenshot at desktop and 390px width" in (mg("m-2", [WR("/work/app/index.html")]) or ""), True)
+      (WD + "/main.py" in why, WD + "/b.py" in why, "`Retry-target: main`" in why, "UI files" in why), (True, True, True, False))
+check("main: UI file adds the rendered-result requirement", "screenshot at desktop and 390px width" in (mg("m-2", [WR(WD + "/index.html")]) or ""), True)
 check("main: docs, memory, plans, scratchpad, tmp and CLAUDE.md edits do not trigger",
-      mg("m-3", [ED("/w/README.md"), ED("/Users/x/.claude/plans/p.md"), ED("/Users/x/.claude/projects/-p/memory/n.md"), WR("/Users/x/.claude/projects/-p/memory/n.json"),
-                 WR("/tmp/claude-501/s/scratchpad/t.py"), WR("/private/var/folders/ab/T/tmp.AbCd1234/x.py"), WR("/w/notes.txt")]), None)
-check("main: sed -i on a .py triggers", "x.py" in (mg("m-4", [BS("cd /w && sed -i '' 's/a/b/' x.py")]) or ""), True)
+      mg("m-3", [ED(WD + "/README.md"), ED("/Users/x/.claude/plans/p.md"), ED("/Users/x/.claude/projects/-p/memory/n.md"), WR("/Users/x/.claude/projects/-p/memory/n.json"),
+                 WR("/tmp/claude-501/s/scratchpad/t.py"), WR("/private/var/folders/ab/T/tmp.AbCd1234/x.py"), WR(WD + "/notes.txt")]), None)
+check("main: sed -i on a .py triggers", "x.py" in (mg("m-4", [BS(f"cd {WD} && sed -i '' 's/a/b/' x.py")]) or ""), True)
 check("main: echo > /dev/null, sed -n, redirect to tmp do not trigger", mg("m-5", [BS("echo x > /dev/null"), BS("sed -n '1,3p' a.py"), BS("ls 2>&1 | head > /dev/null"), BS("cat <<'EOF' > /tmp/claude-501/scratchpad/h.py\nx > 3\nEOF")]), None)
 check("main: a redirect through a VAR assigned to a tmp dir is resolved and ignored; an unknown $VAR counts", (mg("m-5b", [BS("S=/private/tmp/x/scratchpad; echo hi > $S/a.py")]), "$UNK/a.py" in (mg("m-5c", [BS("echo hi > $UNK/a.py")]) or "")), (None, True))
 check("main: unknown Bash write (git apply) fails closed", "?" in (mg("m-6", [BS("git apply fix.diff")]) or ""), True)
-check("main: a verifier launched after the edit (running) is quiet", mg("m-7", [ED("/w/a.py"), *VM(1)]), None)
-check("main: PASS after the edit passes", mg("m-8", [ED("/w/a.py"), *VM(2), *PM(2)]), None)
-check("main: edit after the check was launched blocks again", "no independent check" in (mg("m-9", [ED("/w/a.py"), *VM(3), *PM(3), ED("/w/b.py")]) or ""), True)
-check("main: FAIL with no edit after blocks (attempt 1 of 3)", (lambda w: ("Verifier failed your own change (attempt 1 of 3): boom" in w, "Retry-target: main" in w))(mg("m-10", [ED("/w/a.py"), *VM(4), *FM(4)]) or ""), (True, True))
-check("main: FAIL, then a main edit, then a main PASS passes", mg("m-11", [ED("/w/a.py"), *VM(5), *FM(5), ED("/w/a.py"), *VM(6), *PM(6)]), None)
-check("main: FAIL then an edit with no new check blocks as unverified", "no independent check" in (mg("m-12", [ED("/w/a.py"), *VM(7), *FM(7), ED("/w/a.py")]) or ""), True)
-check("main: same FAILURE twice says stop retrying, once", (lambda e, a, b: ("Same failure as attempt 1 for your own change" in (a or ""), b))(0, mg("m-13", [ED("/w/a.py"), *VM(8), *FM(8, "x line 3"), ED("/w/a.py"), *VM(9), *FM(9, "x line 9")]),
-      mg("m-13", [ED("/w/a.py"), *VM(8), *FM(8, "x line 3"), ED("/w/a.py"), *VM(9), *FM(9, "x line 9")])), (True, None))
-check("main: third FAIL is exhausted, no block", mg("m-14", [ED("/w/a.py"), *VM(10), *FM(10, "p"), ED("/w/a.py"), *VM(11), *FM(11, "q"), ED("/w/a.py"), *VM(12), *FM(12, "r")]), None)
-check("main: CANT-RUN never blocks", mg("m-15", [ED("/w/a.py"), *VM(13), *hb("verM13", "VERDICT: CANT-RUN\nFAILURE: no db")]), None)
-fmr = [ED("/w/a.py"), *VM(14), *FM(14, "zzz")]
+check("main: a verifier launched after the edit (running) is quiet", mg("m-7", [ED(WD + "/a.py"), *VM(1)]), None)
+check("main: PASS after the edit passes", mg("m-8", [ED(WD + "/a.py"), *VM(2), *PM(2)]), None)
+check("main: edit after the check was launched blocks again", "no independent check" in (mg("m-9", [ED(WD + "/a.py"), *VM(3), *PM(3), ED(WD + "/b.py")]) or ""), True)
+check("main: FAIL with no edit after blocks (attempt 1 of 3)", (lambda w: ("Verifier failed your own change (attempt 1 of 3): boom" in w, "Retry-target: main" in w))(mg("m-10", [ED(WD + "/a.py"), *VM(4), *FM(4)]) or ""), (True, True))
+check("main: FAIL, then a main edit, then a main PASS passes", mg("m-11", [ED(WD + "/a.py"), *VM(5), *FM(5), ED(WD + "/a.py"), *VM(6), *PM(6)]), None)
+check("main: FAIL then an edit with no new check blocks as unverified", "no independent check" in (mg("m-12", [ED(WD + "/a.py"), *VM(7), *FM(7), ED(WD + "/a.py")]) or ""), True)
+check("main: same FAILURE twice says stop retrying, once", (lambda e, a, b: ("Same failure as attempt 1 for your own change" in (a or ""), b))(0, mg("m-13", [ED(WD + "/a.py"), *VM(8), *FM(8, "x line 3"), ED(WD + "/a.py"), *VM(9), *FM(9, "x line 9")]),
+      mg("m-13", [ED(WD + "/a.py"), *VM(8), *FM(8, "x line 3"), ED(WD + "/a.py"), *VM(9), *FM(9, "x line 9")])), (True, None))
+check("main: third FAIL is exhausted, no block", mg("m-14", [ED(WD + "/a.py"), *VM(10), *FM(10, "p"), ED(WD + "/a.py"), *VM(11), *FM(11, "q"), ED(WD + "/a.py"), *VM(12), *FM(12, "r")]), None)
+check("main: CANT-RUN never blocks", mg("m-15", [ED(WD + "/a.py"), *VM(13), *hb("verM13", "VERDICT: CANT-RUN\nFAILURE: no db")]), None)
+fmr = [ED(WD + "/a.py"), *VM(14), *FM(14, "zzz")]
 check("main: Retry skipped passes", mg("m-16", fmr, last_assistant_message="Retry skipped: spec is wrong, not the code\nbye zzz"), None)
 check("main: Retry skipped logs reason once", [(e["agent"], e["reason"]) for e in ta_events() if e["event"] == "retry-skipped" and e["agent"] == "main"], [("main", "spec is wrong, not the code bye zzz")])
 mg("m-16", fmr, last_assistant_message="Retry skipped: again")
 check("main: retry-skipped not logged twice", len([e for e in ta_events() if e["event"] == "retry-skipped" and e["agent"] == "main"]), 1)
-check("main: Verify skipped does not waive main-unverified", "no independent check" in (mg("m-17", [ED("/w/zz.py")], last_assistant_message="Verify skipped: tiny") or ""), True)
+check("main: Verify skipped does not waive main-unverified", "no independent check" in (mg("m-17", [ED(WD + "/zz.py")], last_assistant_message="Verify skipped: tiny") or ""), True)
 check("main: main-unverified and main verdicts are logged", ({e["event"] for e in ta_events() if e.get("agent") == "main"} >= {"main-unverified", "verify-fail", "verify-pass", "cant-run"}), True)
 
 # interpreter writes and relative paths
-PYW = "python3 -I - <<'X'\nimport json\np='/w/cfg/settings.json'\nd=json.load(open(p))\njson.dump(d,open(p,'w'))\nX"
-check("interp: python heredoc json.dump to a literal path counts, with that path", "/w/cfg/settings.json" in (mg("i-1", [BS(PYW)]) or ""), True)
+PYW = "python3 -I - <<'X'\nimport json\np='/w/settings.py'\nd=json.load(open(p))\njson.dump(d,open(p,'w'))\nX"
+check("interp: python heredoc json.dump to a literal path counts, with that path", WD + "/settings.py" in (mg("i-1", [BS(PYW.replace("/w/", WD + "/"))]) or ""), True)
 check("interp: read-only python -c json.load does not count", mg("i-2", [BS("python3 -I -c \"import json;print(json.load(open('/w/cfg/settings.json')))\"")]), None)
 check("interp: json.dump to a scratchpad path does not count", mg("i-3", [BS("python3 - <<'X'\nimport json\njson.dump({}, open('/tmp/claude-501/s/scratchpad/x.json','w'))\nX")]), None)
 check("interp: write with no visible path is unknown (?)", "?" in (mg("i-4", [BS("python3 - <<'X'\nfrom pathlib import Path\nPath(sys.argv[1]).write_text('x')\nX")]) or ""), True)
-check("interp: sys.argv path on the command line is used", "/w/out.py" in (mg("i-5", [BS("python3 - /w/out.py <<'X'\nopen(sys.argv[1],'w').write('x')\nX")]) or ""), True)
+check("interp: sys.argv path on the command line is used", WD + "/out.py" in (mg("i-5", [BS(f"python3 - {WD}/out.py <<'X'\nopen(sys.argv[1],'w').write('x')\nX")]) or ""), True)
 check("interp: node writeFileSync counts, node console.log does not", ("a.js" in (mg("i-6", [BS("node -e \"require('fs').writeFileSync('a.js','x')\"")]) or ""), mg("i-7", [BS("node -e \"console.log(1)\"")])), (True, None))
 check("interp: a doc written by python is ignored", mg("i-8", [BS("python3 - <<'X'\nopen('/w/NOTES.md','w').write('x')\nX")]), None)
 check("interp: the -c body is never taken for a path; $HOME resolves", (mg("i-9", [BS("python3 -c \"import json;open('/w/a/b.json','w')\"")]) or "").count("import"), 0)
 CWDED = lambda e, cwd: {**e, "cwd": cwd}
 check("relative: Edit/sed -i resolve against the entry's cwd and dedupe with the absolute path",
-      (lambda w: (w.count("/w/proj/test_harness.py"), "(+" in w))(mg("r-1", [CWDED(BS("sed -i s/a/b/ test_harness.py"), "/w/proj"), CWDED(ED("/w/proj/test_harness.py"), "/w/proj")]) or ""), (1, False))
-check("relative: an earlier cd <abs> in the same command wins over the cwd", "/w/other/x.py" in (mg("r-2", [CWDED(BS("cd /w/other && sed -i s/a/b/ x.py"), "/w/proj")]) or ""), True)
-check("relative: a relative doc/scratch path stays excluded after resolving", mg("r-3", [CWDED(BS("echo x > notes.md"), "/w/proj"), CWDED(BS("echo x > out.py"), "/tmp/claude-501/scratchpad")]), None)
+      (lambda w: (w.count(WD + "/test_harness.py"), "(+" in w))(mg("r-1", [CWDED(BS("sed -i s/a/b/ test_harness.py"), WD + "/proj"), CWDED(ED(WD + "/test_harness.py"), WD + "/proj")]) or ""), (1, False))
+check("relative: an earlier cd <abs> in the same command wins over the cwd", WD + "/x.py" in (mg("r-2", [CWDED(BS(f"cd {WD} && sed -i s/a/b/ x.py"), WD + "/proj")]) or ""), True)
+check("relative: a relative doc/scratch path stays excluded after resolving", mg("r-3", [CWDED(BS("echo x > notes.md"), WD + "/proj"), CWDED(BS("echo x > out.py"), "/tmp/claude-501/scratchpad")]), None)
 
 # observed-change detection: parser fallbacks, read-only allowlist, exclusions, write-watch.py
 W = lambda c, cwd="/w": ss.tool_writes("Bash", {"command": c}, cwd)
@@ -520,8 +471,10 @@ for cmd, want in [("cat a | grep b; git diff | wc -l", True), ("ls -la && pwd", 
                   ("echo hi > out.txt", False), ("find . -name x -delete", False), ("find . -exec rm {} ;", False), ("cat a | tee b", False), ("git commit -m x", False), ("cp a b", False),
                   ("echo $(rm a)", False), ("ls `touch x`", False), ("python3 -c 'print(1)'", False), ("cd /w && grep -rn x . | head", True)]:
     check(f"read-only: `{cmd}` -> {want}", ss.is_read_only(cmd), want)
-check("exclusions: SKILL.md and files under skills/hooks dirs count, README.md and plain .txt do not",
-      (ss.is_code("/p/SKILL.md"), ss.is_code("/p/CLAUDE.md"), ss.is_code("/p/skills/x/notes.md"), ss.is_code("/p/hooks/n.txt"), ss.is_code("/p/README.md"), ss.is_code("/p/n.txt")), (True, True, True, True, False, False))
+check("exclusions: only executable code counts; docs and config/data never do, a .py or .sh under hooks/ does",
+      (ss.is_code("/p/SKILL.md"), ss.is_code("/p/CLAUDE.md"), ss.is_code("/p/skills/x/notes.md"), ss.is_code("/p/hooks/n.txt"), ss.is_code("/p/README.md"), ss.is_code("/p/n.txt"),
+       ss.is_code("/p/settings.json"), ss.is_code("/p/a.yml"), ss.is_code("/p/a.toml"), ss.is_code("/p/a.PLIST"), ss.is_code("/p/uv.lock"), ss.is_code("/p/x.conf"),
+       ss.is_code("/p/hooks/h.py"), ss.is_code("/p/hooks/h.sh"), ss.is_code("/p/bin/session-state")), (False,) * 12 + (True,) * 3)
 check("exclusions: temp dirs are excluded unless the cwd lives in temp; scratchpad, memory, plans, /dev/null never count",
       (ss.is_code("/tmp/proj/lib.py"), ss.is_code("/private/var/folders/ab/T/proj/lib.py"), ss.is_code("/tmp/proj/lib.py", "/work"), ss.is_code("/tmp/proj/lib.py", "/tmp/proj"),
        ss.is_code("/private/var/folders/ab/T/proj/lib.py", "/var/folders/ab/T/proj"), ss.is_code("/tmp/c/scratchpad/lib.py", "/tmp/c"), ss.is_code("/dev/null"),
@@ -530,8 +483,23 @@ check("exclusions: $TMPDIR writes are quiet from a normal cwd and count when the
       (W("echo x > $TMPDIR/a.py", "/proj"), W("echo x > ${TMPDIR}/a.py", "/proj"), W("echo x > $TMPDIR/a.py", "/var/folders/ab/T/proj")), ([], [], ["$TMPDIR/a.py"]))
 check("exclusions: mktemp-style dirs are excluded unless the session cwd is inside them",
       (ss.is_code("/var/folders/ab/T/tmp.AbCd1234/lib.py"), ss.is_code("/var/folders/ab/T/tmp.AbCd1234/lib.py", "/var/folders/ab/T/tmp.AbCd1234/sub"), ss.is_code("/tmp/tmp.XyZ12345/lib.py", "/work")), (False, True, False))
-check("exclusions: guard counts a TMPDIR project when the entry cwd is inside it", "lib.py" in (mg("x-1", [CWDED(WR("/var/folders/ab/T/tmp.AbCd1234/lib.py"), "/var/folders/ab/T/tmp.AbCd1234")]) or ""), True)
+MKD = tmp / "tmp.GuardX99"
+MKD.mkdir()
+check("exclusions: guard counts a TMPDIR project when the entry cwd is inside it", "lib.py" in (mg("x-1", [CWDED(WR(f"{MKD}/lib.py"), str(MKD))]) or ""), True)
 check("exclusions: guard ignores it when the cwd is elsewhere", mg("x-2", [CWDED(WR("/var/folders/ab/T/tmp.AbCd1234/lib.py"), "/work")]), None)
+
+# unchanged copy / vanished tree: main-unverified paths that need no check
+RG = Path(WD) / "_rg_scratch"
+RG.mkdir()
+(RG / "a.py").write_text("print(1)\n")
+(RG / "b.py").write_text("print(1)\n")
+(RG / "c.py").write_text("print(2)\n")
+check("main: a copy with the same bytes as a verified file needs no new check", mg("cp-1", [ED(str(RG / "a.py")), *VM(20), ED(str(RG / "b.py"))]), None)
+check("main: a copy with different bytes still blocks", "c.py" in (mg("cp-2", [ED(str(RG / "a.py")), *VM(21), ED(str(RG / "c.py"))]) or ""), True)
+check("main: same bytes but the original was never verified still blocks", "b.py" in (mg("cp-3", [ED(str(RG / "a.py")), ED(str(RG / "b.py"))]) or ""), True)
+check("main: a path whose directory is gone too (removed worktree) is dropped", mg("cp-4", [ED(str(RG / "gone-tree" / "src" / "x.py"))]), None)
+check("main: a deleted file in a directory that still exists still blocks", "deleted.py" in (mg("cp-5", [ED(str(RG / "deleted.py"))]) or ""), True)
+shutil.rmtree(RG)
 
 # write-watch.py end to end on a throwaway git repo
 repo = tmp / "wwrepo"
@@ -567,7 +535,7 @@ check("write-watch: a script that writes is observed (only the new file)", ww("p
 check("write-watch: a formatter-like script rewriting a tracked file is observed", ww("python3 fmt.py"), ([R + "/f.py"], "main"))
 check("write-watch: git checkout -- f.py (change leaves git status) is observed", ww("git checkout -- f.py"), ([R + "/f.py"], "main"))
 check("write-watch: a commit moves HEAD; files written in the command are listed, files already dirty before it are not (committing is not authoring)", ww("echo y > g2.py && git add -A && git -c user.email=t@t -c user.name=t commit -qm more"), ([R + "/g2.py"], "main"))
-check("write-watch: docs are not code, SKILL.md is", ww("echo x >> README.md; echo y > SKILL.md"), ([R + "/SKILL.md"], "main"))
+check("write-watch: docs are not code, a script is", ww("echo x >> README.md; echo y > s.sh"), ([R + "/s.sh"], "main"))
 check("write-watch: a read-only command writes no event", ww("cat f.py | grep a; git status"), None)
 check("write-watch: a command that changes nothing writes an empty event", ww("python3 -c pass"), ([], "main"))
 plain = tmp / "plain"
@@ -716,25 +684,25 @@ check("orphan: Stop of a subagent runs no recovery", (ta_hook("retry-guard.py", 
 
 ev_home = ta / "state/try-again"
 # `~` and $HOME normalize to one path; observed paths replace the parser's inside a covered repo, parser kept elsewhere
-check("tilde: ~/ and $HOME/ writes expand to the same absolute path", (W("cp a ~/.claude/settings.json"), W("cp a $HOME/.claude/settings.json")), ([str(Path.home()) + "/.claude/settings.json"],) * 2)
-check("tilde: the same file via ~ and absolute shows once in the block", (mg("t-1", [BS("cp a ~/proj/x.py"), ED(str(Path.home()) + "/proj/x.py")]) or "").count("/proj/x.py"), 1)
-INTERPS = "python3 - <<'X'\nimport json\nL = ['%s/hooks/write-watch.py']\nopen('/w/other/out.json', 'w').write(json.dumps(L))\nX" % repo.resolve()
+check("tilde: ~/ and $HOME/ writes expand to the same absolute path", (W("cp a ~/.claude/hooks/h.py"), W("cp a $HOME/.claude/hooks/h.py")), ([str(Path.home()) + "/.claude/hooks/h.py"],) * 2)
+check("tilde: the same file via ~ and absolute shows once in the block", (mg("t-1", [BS("cp a ~/.claude/x.py"), ED(str(Path.home()) + "/.claude/x.py")]) or "").count("/.claude/x.py"), 1)
+INTERPS = "python3 - <<'X'\nimport json\nL = ['%s/hooks/write-watch.py']\nopen('%s/out.py', 'w').write(json.dumps(L))\nX" % (repo.resolve(), WD)
 (ev_home / "writes-fp1.jsonl").write_text(json.dumps({"ts": 1, "tool_use_id": "tuFp", "agent": "main", "agent_type": "main", "paths": [], "repos": [str(repo.resolve())]}) + "\n")
-BSFP = {"type": "assistant", "cwd": "/w", "message": {"content": [{"type": "tool_use", "id": "tuFp", "name": "Bash", "input": {"command": INTERPS}}]}}
+BSFP = {"type": "assistant", "cwd": WD, "message": {"content": [{"type": "tool_use", "id": "tuFp", "name": "Bash", "input": {"command": INTERPS}}]}}
 wfp = mg("fp1", [BSFP]) or ""
-check("interp: a quoted path used only as a value is not a write target", (str(repo.resolve()) + "/hooks" in wfp, "/w/other/out.json" in wfp), (False, True))
-SETT = "python3 -I - <<'EOF'\nimport json\np='/Users/x/.claude/settings.json'\nd=json.load(open(p))\nd['hooks']['y'] = ['$HOME/.claude/hooks/write-watch.py']\njson.dump(d,open(p,'w'))\nEOF"
-check("interp: the settings heredoc flags only settings.json, not the hook path in a string", W(SETT), ["/Users/x/.claude/settings.json"])
+check("interp: a quoted path used only as a value is not a write target", (str(repo.resolve()) + "/hooks" in wfp, WD + "/out.py" in wfp), (False, True))
+SETT = "python3 -I - <<'EOF'\nimport json\np='/Users/x/.claude/lib/settings.py'\nd=json.load(open(p))\nd['hooks']['y'] = ['$HOME/.claude/hooks/write-watch.py']\njson.dump(d,open(p,'w'))\nEOF"
+check("interp: the settings heredoc flags only settings.json, not the hook path in a string", W(SETT), ["/Users/x/.claude/lib/settings.py"])
 check("interp: open('/x/hooks/a.py','w') is flagged next to a string-only path", W("python3 - <<'X'\nL=['/x/hooks/b.py']\nopen('/x/hooks/a.py','w').write('x')\nX"), ["/x/hooks/a.py"])
 check("interp: p='/x/a.py'; open(p,'w') resolves the assignment", W("python3 - <<'X'\np='/x/a.py'\nopen(p,'w').write('x')\nX"), ["/x/a.py"])
 check("interp: Path('/x/a.py').write_text and shutil.copy destination", (W("python3 - <<'X'\nfrom pathlib import Path\nPath('/x/a.py').write_text('x')\nX"), W("python3 - <<'X'\nimport shutil\nshutil.copy('/x/src.py','/x/dst.py')\nX")), (["/x/a.py"], ["/x/dst.py"]))
 check("interp: q = Path('/x/q.py'); q.write_text resolves; an f-string target is unknown", (W("python3 - <<'X'\nfrom pathlib import Path\nq = Path('/x/q.py')\nq.write_text('x')\nX"), W("python3 - <<'X'\nopen(f'/x/{n}.py','w')\nX")), (["/x/q.py"], ["?"]))
 ev_fp = {"ts": 1, "tool_use_id": "tuFq", "agent": "main", "agent_type": "main", "paths": [], "repos": [str(repo.resolve())]}
-BSFQ = {"type": "assistant", "cwd": str(repo), "message": {"content": [{"type": "tool_use", "id": "tuFq", "name": "Bash", "input": {"command": "python3 - <<'X'\nopen('%s/x.py','w').write('x')\nopen('/w/other/y.json','w').write('x')\nX" % repo.resolve()}}]}}
+BSFQ = {"type": "assistant", "cwd": str(repo), "message": {"content": [{"type": "tool_use", "id": "tuFq", "name": "Bash", "input": {"command": "python3 - <<'X'\nopen('%s/x.py','w').write('x')\nopen('%s/y.py','w').write('x')\nX" % (repo.resolve(), WD)}}]}}
 (ev_home / "writes-fq1.jsonl").write_text(json.dumps(ev_fp) + "\n")
 wq1, wq2 = mg("fq1", [BSFQ]) or "", mg("fq2", [BSFQ]) or ""
-check("observed: replaces the parser's repo path (nothing changed) and keeps the non-repo one", (str(repo.resolve()) + "/x.py" in wq1, "/w/other/y.json" in wq1), (False, True))
-check("observed: without an event both parser paths count", (str(repo.resolve()) + "/x.py" in wq2, "/w/other/y.json" in wq2), (True, True))
+check("observed: replaces the parser's repo path (nothing changed) and keeps the non-repo one", (str(repo.resolve()) + "/x.py" in wq1, WD + "/y.py" in wq1), (False, True))
+check("observed: without an event both parser paths count", (str(repo.resolve()) + "/x.py" in wq2, WD + "/y.py" in wq2), (True, True))
 
 # fail closed in interpreter bodies; watched non-git roots
 for cmd in ["python3 -c \"import pathlib;p='a.py';pathlib.Path(p).open('w').write('x')\"", "python3 -c \"from pathlib import Path;Path('a.py').touch()\"", "python3 -c \"import os;os.system('echo x > a.py')\"",
@@ -745,10 +713,10 @@ for cmd in ["python3 -c \"import pathlib;p='a.py';pathlib.Path(p).open('w').writ
 for cmd in ["python3 -c \"import json;print(json.load(open(p)))\"", "python3 -c \"print(1)\"", "python3 -c \"print(open('a.py', 'r').read())\"", "python3 -c \"from pathlib import Path;print(Path('a').open('rb').read())\"",
             "python3 -c \"import json,sys;print(json.dumps({'a': 1}))\""]:
     check(f"interp read-only stays quiet: {cmd[:60]}", W(cmd), [])
-(ev_home / "writes-fc1.jsonl").write_text(json.dumps({"ts": 1, "tool_use_id": "tuFc", "agent": "main", "agent_type": "main", "paths": ["/w/zz.py"], "repos": ["/w"]}) + "\n")
-BSFC = {"type": "assistant", "cwd": "/w", "message": {"content": [{"type": "tool_use", "id": "tuFc", "name": "Bash", "input": {"command": "python3 -c \"import os;os.system('echo x > zz.py')\""}}]}}
+(ev_home / "writes-fc1.jsonl").write_text(json.dumps({"ts": 1, "tool_use_id": "tuFc", "agent": "main", "agent_type": "main", "paths": [WD + "/zz.py"], "repos": ["/w"]}) + "\n")
+BSFC = {"type": "assistant", "cwd": WD, "message": {"content": [{"type": "tool_use", "id": "tuFc", "name": "Bash", "input": {"command": "python3 -c \"import os;os.system('echo x > zz.py')\""}}]}}
 wfc = mg("fc1", [BSFC]) or ""
-check("interp fail-closed: an observed event replaces the ? inside its repo", ("/w/zz.py" in wfc, "?" in wfc), (True, False))
+check("interp fail-closed: an observed event replaces the ? inside its repo", (WD + "/zz.py" in wfc, "?" in wfc), (True, False))
 wroot = tmp / "wroot"
 wroot.mkdir()
 (wroot / "a.py").write_text("x\n")
@@ -773,15 +741,15 @@ check("watch roots: a root over the file cap is skipped and `watch-cap` is logge
 (ta / "write-watch-roots").write_text("/nonexistent-watch-root\n")
 
 # retry_state merges the events: an unknown write (bash script) is replaced by what was observed
-BSID = {"type": "assistant", "cwd": "/w", "message": {"content": [{"type": "tool_use", "id": "tuObs", "name": "Bash", "input": {"command": "bash fix.sh"}}]}}
-(ev_home / "writes-obs1.jsonl").write_text(json.dumps({"ts": 1, "tool_use_id": "tuObs", "agent": "main", "agent_type": "main", "paths": ["/w/changed.py"]}) + "\n")
+BSID = {"type": "assistant", "cwd": WD, "message": {"content": [{"type": "tool_use", "id": "tuObs", "name": "Bash", "input": {"command": "bash fix.sh"}}]}}
+(ev_home / "writes-obs1.jsonl").write_text(json.dumps({"ts": 1, "tool_use_id": "tuObs", "agent": "main", "agent_type": "main", "paths": [WD + "/changed.py"]}) + "\n")
 wobs = mg("obs1", [BSID]) or ""
-check("retry_state: an observed write replaces the unknown (?) of its Bash command", ("/w/changed.py" in wobs, "?" in wobs), (True, False))
+check("retry_state: an observed write replaces the unknown (?) of its Bash command", (WD + "/changed.py" in wobs, "?" in wobs), (True, False))
 (ev_home / "writes-obs2.jsonl").write_text(json.dumps({"ts": 1, "tool_use_id": "tuObs", "agent": "main", "agent_type": "main", "paths": []}) + "\n")
 check("retry_state: observed nothing changed clears the unknown", mg("obs2", [BSID]), None)
 check("retry_state: without an event the unknown still counts", "?" in (mg("obs3", [BSID]) or ""), True)
 (ev_home / "writes-obs4.jsonl").write_text("".join(json.dumps(e) + "\n" for e in [
-    {"ts": 1, "tool_use_id": "t1", "agent": "ver9", "agent_type": "verifier", "paths": ["/w/v.py"]}, {"ts": 1, "tool_use_id": "t2", "agent": "impl9", "agent_type": "implementer", "paths": ["/w/ui.css"]}]))
+    {"ts": 1, "tool_use_id": "t1", "agent": "ver9", "agent_type": "verifier", "paths": [WD + "/v.py"]}, {"ts": 1, "tool_use_id": "t2", "agent": "impl9", "agent_type": "implementer", "paths": [WD + "/ui.css"]}]))
 check("retry_state: verifier writes are ignored, implementer writes feed its UI note", (mg("obs4", [a_agent("uo", "implementer", "x"), agent_res("uo", "impl9"), *hb("impl9", "ok\nSTATUS: done")]) or "").count("390px"), 1)
 
 # Retry skipped needs the failure quote; a pending resume is not "done with no check"
@@ -799,17 +767,17 @@ sd.mkdir(parents=True)
 def sub_agent(aid, kind, entries):
     (sd / f"agent-{aid}.jsonl").write_text("".join(json.dumps(side(x)) + "\n" for x in entries))
     (sd / f"agent-{aid}.meta.json").write_text(json.dumps({"agentType": kind}))
-sub_agent("gp1", "general-purpose", [ED("/w/gp.py")])
+sub_agent("gp1", "general-purpose", [ED(WD + "/gp.py")])
 sub_agent("ex1", "Explore", [BS("sed -i s/a/b/ /w/ex.py")])
 sub_agent("rv1", "reviewer", [BS("sed -i s/a/b/ /w/rv.py")])
-sub_agent("vf1", "verifier", [ED("/w/vf.py")])
-sub_agent("im1", "implementer", [ED("/w/im.py"), ED("/w/im.css")])
+sub_agent("vf1", "verifier", [ED(WD + "/vf.py")])
+sub_agent("im1", "implementer", [ED(WD + "/im.py"), ED(WD + "/im.css")])
 whys = mg("sa-1", [a_agent("ug", "general-purpose", "x"), agent_res("ug", "gp1"), a_agent("ue", "Explore", "x"), agent_res("ue", "ex1")]) or ""
 check("subagents: general-purpose edit counts; Explore, reviewer, verifier and implementer edits do not",
-      ("/w/gp.py" in whys, any(x in whys for x in ("ex.py", "rv.py", "vf.py", "im.py"))), (True, False))
+      (WD + "/gp.py" in whys, any(x in whys for x in ("ex.py", "rv.py", "vf.py", "im.py"))), (True, False))
 sd2 = proj / "sa-2" / "subagents"
 sd2.mkdir(parents=True)
-(sd2 / "agent-implU.jsonl").write_text(json.dumps(side(WR("/w/ui/app.css"))) + "\n")
+(sd2 / "agent-implU.jsonl").write_text(json.dumps(side(WR(WD + "/ui/app.css"))) + "\n")
 (sd2 / "agent-implU.meta.json").write_text(json.dumps({"agentType": "implementer"}))
 IU = [a_agent("uu", "implementer", "x"), agent_res("uu", "implU"), *hb("implU", "ok\nSTATUS: done")]
 check("implementer UI: done with no verifier adds the rendered-result requirement", "390px" in (mg("sa-2", IU) or ""), True)
@@ -820,16 +788,43 @@ fsk = ta_tr("g-rs2", [a_agent("uk", "implementer", "x"), agent_res("uk", "implK"
 guard_blocks(fsk, last_assistant_message="Retry skipped: brief wrong, nope"); guard_blocks(fsk, last_assistant_message="Retry skipped: brief wrong, nope")
 check("retry-skipped: logged once per (T, verifier) with the reason", [(e["agent"], e["reason"]) for e in ta_events() if e["event"] == "retry-skipped" and e["agent"] == "implK"], [("implK", "brief wrong, nope")])
 
+# a git that hangs (big repo): the repo is skipped, ww-timeout is logged once, never hook-error
+shim = tmp / "slow-git"
+shim.mkdir()
+(shim / "git").write_text("#!/bin/sh\nsleep 5\n")
+(shim / "git").chmod(0o755)
+slow_env = {**ta_env, "PATH": f"{shim}:{os.environ['PATH']}"}
+n_err = len([e for e in ta_events() if e["event"] == "hook-error"])
+
+
+def slow_hook(event, tid, session="wst"):
+    payload = {"session_id": session, "tool_name": "Bash", "tool_input": {"command": "sed -i s/a/b/ f.py"}, "tool_use_id": tid, "cwd": str(repo), "hook_event_name": event}
+    return subprocess.run([str(H / "write-watch.py")], input=json.dumps(payload), capture_output=True, text=True, env=slow_env)
+
+
+r1, r2 = slow_hook("PreToolUse", "slow1"), slow_hook("PreToolUse", "slow2")
+check("git timeout: Pre hook exits 0 quietly and takes no snapshot", (r1.returncode, r1.stderr, (ta / "state/try-again/snap-wst-slow1").exists()), (0, "", False))
+check("git timeout: ww-timeout logged once per repo per session, no hook-error",
+      ([(e["event"], e["repo"]) for e in ta_events() if e["event"] == "ww-timeout"], len([e for e in ta_events() if e["event"] == "hook-error"]) - n_err), ([("ww-timeout", str(repo))], 0))
+(ta / "state/try-again/snap-wst-slow3").write_text(json.dumps({"meta": {"tool_use_id": "slow3", "agent": "main", "agent_type": "main", "cwd": str(repo), "session": "wst", "t0": 0},
+                                                              "repos": [{"top": str(repo), "head": "abc", "files": {"gone.py": [1, 1]}}], "watch": {}, "watch_roots": []}))
+r3 = slow_hook("PostToolUse", "slow3")
+wf = ta / "state/try-again" / "writes-wst.jsonl"
+check("git timeout: Post hook diffs nothing and invents no write or deletion", (r3.returncode, r3.stderr, [json.loads(x)["paths"] for x in wf.read_text().splitlines()]), (0, "", [[]]))
+rg = subprocess.run([str(H / "retry-guard.py")], input=json.dumps({"session_id": "wst", "cwd": str(repo), "transcript_path": str(ta_tr("slow-g", [ED(WD + "/zz.py")])), "stop_hook_active": False,
+                                                                    "last_assistant_message": "done"}), capture_output=True, text=True, env=slow_env)
+check("git timeout: the guard still runs and blocks on the transcript's own edit", ("zz.py" in rg.stdout, len([e for e in ta_events() if e["event"] == "hook-error"]) - n_err), (True, 0))
+
 # try-again stats
 (ta / "logs" / "try-again.jsonl").write_text("".join(json.dumps(e) + "\n" for e in [
     {"event": "verify-pass", "agent": "A", "attempt": 1}, {"event": "verify-fail", "agent": "B", "attempt": 1}, {"event": "verify-pass", "agent": "B", "attempt": 2},
-    {"event": "verify-fail", "agent": "C", "attempt": 1}, {"event": "exhausted", "agent": "C"}, {"event": "nudge", "agent": "D"},
-    {"event": "nudge-outcome", "agent": "D", "status": "done"}, {"event": "repeat-fail", "agent": "C"},
+    {"event": "verify-fail", "agent": "C", "attempt": 1}, {"event": "exhausted", "agent": "C"},
+    {"event": "repeat-fail", "agent": "C"},
     {"event": "retry-skipped", "agent": "C", "reason": "r1"}, {"event": "retry-skipped", "agent": "main", "reason": "r2"}, {"event": "main-unverified", "agent": "main"},
     {"event": "verify-fail", "agent": "main", "attempt": 1}, {"event": "verify-pass", "agent": "main", "attempt": 2}]))
 stats = subprocess.run([str(B / "try-again"), "stats"], capture_output=True, text=True, env=ta_env)
 print(stats.stdout, end="")
-check("stats: pass rate by attempt, nudges, counters", ("passed by attempt 1: 1/3" in stats.stdout, "passed by attempt 2: 2/3" in stats.stdout, "nudges sent: 1; outcomes: done=1" in stats.stdout, "repeat-fail: 1" in stats.stdout, "main (own code/UI) verdicts by attempt: 1: fail=1; 2: pass=1" in stats.stdout, "retry-skipped: 2; last: r1 | r2  main-unverified: 1" in stats.stdout), (True,) * 6)
+check("stats: pass rate by attempt, counters", ("passed by attempt 1: 1/3" in stats.stdout, "passed by attempt 2: 2/3" in stats.stdout, "nudges" not in stats.stdout, "repeat-fail: 1" in stats.stdout, "main (own code/UI) verdicts by attempt: 1: fail=1; 2: pass=1" in stats.stdout, "retry-skipped: 2; last: r1 | r2  main-unverified: 1" in stats.stdout), (True,) * 6)
 
 print(f"{'FAILED' if fails else 'OK'}: {fails} failure(s)")
 sys.exit(1 if fails else 0)
