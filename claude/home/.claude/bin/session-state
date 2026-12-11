@@ -319,30 +319,6 @@ def dedent_report(body: str) -> str:
     return "\n".join(ln[2:] if ln.startswith("  ") else ln for ln in body.splitlines()).strip()
 
 
-def handback_report(agent_transcript: str) -> str:
-    """The `message` of the last SubagentHandback call in a subagent transcript if no assistant entry follows it, else "" (unreadable counts as none)."""
-    out = ""
-    try:
-        with open(agent_transcript, "rb") as fh:
-            for raw in fh:
-                if b"SubagentHandback" not in raw and b"assistant" not in raw:
-                    continue
-                try:
-                    entry = json.loads(raw)
-                except ValueError:
-                    continue
-                content = (entry.get("message") or {}).get("content")
-                if b"SubagentHandback" not in raw and isinstance(entry, dict) and entry.get("type") == "assistant":
-                    out = ""  # the agent spoke after its hand-back: that hand-back is stale
-                    continue
-                for b in content if isinstance(content, list) else []:
-                    if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "SubagentHandback":
-                        out = str((b.get("input") or {}).get("message") or out)
-    except OSError:
-        pass
-    return out
-
-
 def last_status(report: str) -> str | None:
     """STATUS value on the last non-blank line of an implementer report, else None."""
     lines = [ln for ln in report.splitlines() if ln.strip()]
@@ -351,10 +327,8 @@ def last_status(report: str) -> str | None:
 
 
 EDIT_TOOLS = {"Edit": "file_path", "Write": "file_path", "MultiEdit": "file_path", "NotebookEdit": "notebook_path"}
-NOT_CODE_EXT = (".md", ".mdx", ".txt", ".rst")
+NOT_CODE_EXT = (".md", ".mdx", ".txt", ".rst", ".json", ".jsonc", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".plist", ".lock")
 UI_EXT = (".html", ".htm", ".css", ".scss", ".sass", ".less", ".jsx", ".tsx", ".vue", ".svelte", ".astro", ".swift", ".xib", ".storyboard")
-INSTRUCTION_NAMES = {"SKILL.md", "CLAUDE.md", "AGENTS.md", "GEMINI.md"}  # instruction code in this harness, not docs
-INSTRUCTION_DIRS = {"skills", "agents", "commands", "hooks", "prompts"}
 TEMP_PREFIXES = ("/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/", "$TMPDIR", "${TMPDIR}")
 MKTEMP_DIR = re.compile(r"/tmp\.[A-Za-z0-9]{4,}(?=/|$)")
 EXCLUDED_EDITORS = {"implementer", "verifier", "reviewer", "Explore"}  # their edits are not "the main session's own change"
@@ -368,7 +342,8 @@ SEGMENT_END = {";", "&&", "||", "|", "&", "(", ")", "\n", ";;", "|&"}
 
 def is_code(path: str, cwd: str = "") -> bool:
     """A written path counts as code/UI unless it is /dev/null, scratchpad, memory, a plan, under a temp dir or a mktemp-style dir (unless the
-    session's cwd is inside it) or docs (.md .mdx .txt .rst, except SKILL/CLAUDE/AGENTS/GEMINI.md and anything under skills/agents/commands/hooks/prompts)."""
+    session's cwd is inside it), docs (.md .mdx .txt .rst) or config/data (.json .jsonc .yaml .yml .toml .ini .cfg .conf .plist .lock). Only executable
+    code counts, so a .py or .sh under hooks/ is code and a SKILL.md is not."""
     p = os.path.expanduser(path.strip())
     if p == "?":
         return True  # unknown write: fail closed (a nag, never a trap)
@@ -383,10 +358,7 @@ def is_code(path: str, cwd: str = "") -> bool:
     if p.startswith(TEMP_PREFIXES) and not (cwd and any(os.path.realpath(cwd) == os.path.realpath(t) or os.path.realpath(cwd).startswith(os.path.realpath(t) + "/")
                                                            for t in ("/tmp", "/var/folders"))):
         return False  # temp space, unless the session itself lives in it (a project under TMPDIR)
-    parts = p.split("/")
-    if p.lower().endswith(NOT_CODE_EXT) and parts[-1] not in INSTRUCTION_NAMES and not INSTRUCTION_DIRS.intersection(parts[:-1]):
-        return False
-    return True
+    return not p.lower().endswith(NOT_CODE_EXT)
 
 
 WRAPPERS = {"sudo", "xargs", "time", "nohup", "env", "command", "exec", "then", "do", "else", "!", "builtin"}
@@ -891,32 +863,52 @@ def ta_once(key: str) -> bool:
 MAX_REPOS, MAX_FILES, SNAP_TTL = 3, 5000, 6 * 3600
 
 
+class WwTimeout(Exception):
+    """A git call for a repo timed out: that repo is skipped for this snapshot."""
+
+
 def ww_git(cwd: str, *args: str) -> bytes | None:
-    r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, timeout=2)
+    try:
+        r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, timeout=2)
+    except subprocess.TimeoutExpired:
+        raise WwTimeout(cwd) from None
     return r.stdout if r.returncode == 0 else None
 
 
-def ww_top(d: str) -> str | None:
-    out = ww_git(d, "rev-parse", "--show-toplevel") if os.path.isdir(d) else None
+def ww_timed_out(data: dict, top: str) -> None:
+    """Log `ww-timeout` once per repo per session."""
+    ta_once(f"ww-timeout-{data.get('session_id') or ''}-{top}") and ta_log(data, "ww-timeout", repo=top)
+
+
+def ww_top(d: str, data: dict | None = None) -> str | None:
+    try:
+        out = ww_git(d, "rev-parse", "--show-toplevel") if os.path.isdir(d) else None
+    except WwTimeout:
+        ww_timed_out(data or {}, d)
+        return None  # a repo too slow for git is skipped; its edits still come from the transcript
     return out.decode().strip() if out else None
 
 
-def ww_repos(cmd: str, cwd: str) -> list[str]:
+def ww_repos(cmd: str, cwd: str, data: dict | None = None) -> list[str]:
     """Git repos a command touches: the one holding cwd, and those of absolute paths in the command."""
     tops: list[str] = []
     cands = [cwd] + [p if os.path.isdir(p) else os.path.dirname(p) for p in re.findall(r"(?<![\w.])/[\w./@+-]+", cmd) if os.path.exists(p)]
     for d in cands:
         if d and not any(d == t or d.startswith(t + "/") for t in tops) and len(tops) < MAX_REPOS:
-            t = ww_top(d)
+            t = ww_top(d, data)
             if t and t not in tops:
                 tops.append(t)
     return tops
 
 
-def ww_snapshot(top: str) -> dict:
-    """HEAD plus git status with (size, mtime_ns) of every listed path."""
-    head = (ww_git(top, "rev-parse", "HEAD") or b"").decode().strip()
-    raw = (ww_git(top, "status", "--porcelain=v1", "-z", "--untracked-files=all") or b"").decode(errors="replace").split("\0")
+def ww_snapshot(top: str, data: dict | None = None) -> dict | None:
+    """HEAD plus git status with (size, mtime_ns) of every listed path. None (and `ww-timeout`) if git is too slow for this repo."""
+    try:
+        head = (ww_git(top, "rev-parse", "HEAD") or b"").decode().strip()
+        raw = (ww_git(top, "status", "--porcelain=v1", "-z", "--untracked-files=all") or b"").decode(errors="replace").split("\0")
+    except WwTimeout:
+        ww_timed_out(data or {}, top)
+        return None
     files: dict[str, list | None] = {}
     skip = False
     for e in raw:
@@ -1062,7 +1054,7 @@ def ww_head_moved(top: str, o: dict, n: dict, t0: int) -> set[str]:
     def existed(p: str) -> bool:  # was the file on disk when the command started? (a deletion committed in-command is authored; one committed after an earlier rm is not)
         if p in o["files"]:
             return o["files"][p] is not None
-        return subprocess.run(["git", "-C", top, "cat-file", "-e", f"{o['head']}:{p}"], capture_output=True, timeout=2).returncode == 0
+        return ww_git(top, "cat-file", "-e", f"{o['head']}:{p}") is not None
 
     def touched(p: str) -> bool:  # ctime too, so a rename (mtime kept) counts; a file gone from disk counts if it existed at the start
         try:
@@ -1089,12 +1081,19 @@ def ww_finish(snap: Path) -> None:
         return
     t0 = meta.get("t0") or 0
     changed: list[str] = []
+    wd = {"session_id": meta["session"], "cwd": meta.get("cwd", "")}
     for o in old["repos"]:
-        n = ww_snapshot(o["top"])
-        if o["head"] != n["head"] and o["head"] and n["head"]:
-            names = ww_head_moved(o["top"], o, n, t0)
-        else:
-            names = {p for p in set(o["files"]) | set(n["files"]) if o["files"].get(p, "absent") != n["files"].get(p, "absent")}
+        n = ww_snapshot(o["top"], wd)
+        if n is None:
+            continue  # git timed out: no diff, no invented writes or deletions
+        try:
+            if o["head"] != n["head"] and o["head"] and n["head"]:
+                names = ww_head_moved(o["top"], o, n, t0)
+            else:
+                names = {p for p in set(o["files"]) | set(n["files"]) if o["files"].get(p, "absent") != n["files"].get(p, "absent")}
+        except WwTimeout:
+            ww_timed_out(wd, o["top"])
+            continue
         names -= ww_ignored(o["top"], sorted(names))
         changed += [os.path.join(o["top"], p) for p in sorted(names)]
     ow = old.get("watch") or {}

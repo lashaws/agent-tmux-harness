@@ -34,9 +34,6 @@ def main() -> int:
     for k in (1, 2, 3):
         n = sum(1 for a in passed.values() if a <= k)
         print(f"  passed by attempt {k}: {n}/{len(judged)}" + (f" ({100 * n // len(judged)}%)" if judged else ""))
-    nudges = sum(1 for e in events if e.get("event") == "nudge")
-    out = Counter(e.get("status") for e in events if e.get("event") == "nudge-outcome")
-    print(f"nudges sent: {nudges}; outcomes: " + (", ".join(f"{k}={v}" for k, v in sorted(out.items())) or "none yet"))
     c = Counter(e.get("event") for e in events)
     main: dict[int, Counter] = {}
     for e in events:
