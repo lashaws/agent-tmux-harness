@@ -18,13 +18,6 @@
     "defaultMode": "auto"
   },
   "skillOverrides": {
-    "google-agents-cli-adk-code": "off",
-    "google-agents-cli-deploy": "off",
-    "google-agents-cli-eval": "off",
-    "google-agents-cli-observability": "off",
-    "google-agents-cli-publish": "off",
-    "google-agents-cli-scaffold": "off",
-    "google-agents-cli-workflow": "off",
     "grill-me": "on"
   },
   "hooks": {
@@ -51,11 +44,6 @@
             "type": "command",
             "command": "$HOME/.claude/hooks/context-size-nudge.sh",
             "timeout": 10
-          },
-          {
-            "type": "command",
-            "command": "$HOME/.claude/hooks/stop-handback-guard.py",
-            "timeout": 5
           },
           {
             "type": "command",
@@ -217,6 +205,16 @@
       }
     ],
     "PreToolUse": [
+      {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$HOME/.claude/hooks/notify-input-needed.sh",
+            "timeout": 10
+          }
+        ]
+      },
       {
         "matcher": "SubagentHandback",
         "hooks": [

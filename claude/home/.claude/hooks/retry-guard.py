@@ -15,7 +15,6 @@ import sys
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
-FOCUS = 'Lashaw uses focus mode and sees only your final message, so the reply you end with next must be your complete answer: restate everything from the blocked reply (findings, answers, links, hand-overs), not just a note about this check.'
 
 ss = SourceFileLoader("ss", str(Path(os.environ.get("TRY_AGAIN_BIN") or Path(__file__).resolve().parent.parent / "bin") / "session-state")).load_module()
 MAX_ATTEMPTS = 3
@@ -110,7 +109,7 @@ def run(data: dict) -> None:
                                 f"Resume it with SendMessage to `{t}`: paste the verifier's observed failure and say 'Try-again attempt {attempt + 1} of {MAX_ATTEMPTS}', "
                                 f"then re-run the verifier with the same `Retry-target: {t}`. If the brief or spec is at fault, write `Retry skipped: <reason>` and stop." + ui)
     if problems and not data.get("stop_hook_active"):
-        print(json.dumps({"decision": "block", "reason": "\n".join(problems + [FOCUS])}))
+        print(json.dumps({"decision": "block", "reason": "\n".join(problems)}))
 
 
 def main() -> int:
