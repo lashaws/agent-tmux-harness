@@ -939,5 +939,31 @@ guard("git commit allowed", "git commit -m x", 0, IR)
 guard("quoted push text allowed", 'echo "git push"', 0, IR)
 check("implementer-refuse.py: bad stdin exits 1", subprocess.run([sys.executable, str(IR)], input="{}", capture_output=True, text=True).returncode, 1)
 
+# --- harness.sh: private names in paths round-trip through the scrub map (throwaway HOME, repo copy and target)
+HSH = os.environ.get("HARNESS_SH") or str(Path(__file__).resolve().parent.parent / "harness.sh")
+rt = tmp / "pathrt"
+(rt / "repo/claude/home").mkdir(parents=True)
+(rt / "fakehome/.cfg/hooks").mkdir(parents=True)
+shutil.copy(HSH, rt / "repo/claude/harness.sh")
+(rt / "repo/claude/manifest.txt").write_text(".cfg/hooks\n")
+(rt / "map.tsv").write_text("acmecorp\t__CO__\nacmecorp-extra\t__CO_EXTRA__\n")
+(rt / "fakehome/.cfg/hooks/acmecorp-extra-run.sh").write_text(f"echo acmecorp {rt / 'fakehome'}\n")
+rt_env = {**os.environ, "HOME": str(rt / "fakehome"), "HARNESS_SCRUB_MAP": str(rt / "map.tsv")}
+
+
+def hsh(cmd, **extra):
+    return subprocess.run(["bash", str(rt / "repo/claude/harness.sh"), cmd], env={**rt_env, **extra}, capture_output=True, text=True)
+
+
+(rt / "repo/claude/home/.cfg/hooks").mkdir(parents=True)
+d = hsh("diff")
+check("path scrub: capture stores the placeholder path (longest entry first)", d.returncode == 1 and "__CO_EXTRA__-run.sh" in d.stdout and "acmecorp" not in d.stdout, True)
+(rt / "repo/claude/home/.cfg/hooks/__CO_EXTRA__-run.sh").write_text("echo __CO__ __HOME__\n")
+check("path scrub: diff is clean through the reverse mapping", hsh("diff").returncode, 0)
+(rt / "target").mkdir()
+ins = hsh("install", HARNESS_TARGET=str(rt / "target"))
+check("path scrub: install restores the real path and contents", (ins.returncode, (rt / "target/.cfg/hooks/acmecorp-extra-run.sh").read_text() if (rt / "target/.cfg/hooks/acmecorp-extra-run.sh").exists() else None), (0, f"echo acmecorp {rt / 'fakehome'}\n"))
+check("path scrub: install leaves no placeholder path behind", sorted(p.name for p in (rt / "target/.cfg/hooks").iterdir()), ["acmecorp-extra-run.sh"])
+
 print(f"{'FAILED' if fails else 'OK'}: {fails} failure(s)")
 sys.exit(1 if fails else 0)

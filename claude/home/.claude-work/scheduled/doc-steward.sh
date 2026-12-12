@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Daily trueage doc-steward run (epic #4345). Started by
-# ~/Library/LaunchAgents/com.lashaw.trueage-doc-steward.plist on weekdays at 06:00 local time.
+# Daily __WORK_APP__ doc-steward run (epic #4345). Started by
+# ~/Library/LaunchAgents/com.lashaw.__WORK_APP__-doc-steward.plist on weekdays at 06:00 local time.
 # Runs a headless Claude session in the primary checkout; the session works in its own worktree.
 # Log: ~/.claude-work/scheduled/logs/doc-steward-<date>.json
 set -uo pipefail
@@ -8,7 +8,7 @@ export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/us
 # The interactive `claude` shell function sets this for ~/work; launchd doesn't run that function,
 # so set it here, or the run uses the default ~/.claude config (no CPP_GATE=off, no DELEGATED_FLOW).
 export CLAUDE_CONFIG_DIR="$HOME/.claude-work"
-repo="$HOME/work/quantum"
+repo="$HOME/work/__WORK_REPO__"
 logdir="$HOME/.claude-work/scheduled/logs"
 mkdir -p "$logdir"
 log="$logdir/doc-steward-$(date +%F).json"
@@ -19,18 +19,18 @@ log="$logdir/doc-steward-$(date +%F).json"
 cd "$repo" || exit 1
 git pull -q --ff-only >/dev/null 2>&1 || true
 
-prompt='You are the daily doc-steward for trueage. Lashaw approved this run on 2026-10-23 (epic #4345): it may open ONE docs pull request per run without a further go-ahead.
+prompt='You are the daily doc-steward for __WORK_APP__. Lashaw approved this run on 2026-10-23 (epic #4345): it may open ONE docs pull request per run without a further go-ahead.
 1. Find the merges since the last run: `git fetch origin main`, then `git log origin/main --since="30 hours ago" --format="%h %s"`. Squash subjects end in (#<pr>); `gh pr view <n>` shows the body.
 2. Follow `.claude/agents/doc-steward.md`. Check the docs that must track reality (AGENTS.md, docs/WORKING_AGREEMENT.md, docs/README.md, infra/README.md, docs/architecture/, docs/handoff/README.md) against what each merge actually changed in code. Docs are not evidence; read the code.
 3. If no doc drifted, skip step 4.
 4. If something drifted:
-   - Open an issue titled `Sync docs with <date> merges` (`gh issue create --label "type: documentation" --type Documentation --project TrueAge --assignee @me`).
+   - Open an issue titled `Sync docs with <date> merges` (`gh issue create --label "type: documentation" --type Documentation --project __WORK_APP_NAME__ --assignee @me`).
    - Use EnterWorktree, then `scripts/worktree-setup.sh`, and fix the drift on branch `docs/doc-steward-<YYYY-MM-DD>`.
    - Write `docs/handoff/docs-doc-steward-<YYYY-MM-DD>.md` per docs/handoff/README.md, with an `- **Issue:** #<n>` line and every box ticked.
    - Run `npm run check:agent-docs`.
    - Commit explicit paths, publish with `scripts/ship-pr.sh`, then queue it with the standalone command `gh pr merge <n> --squash --auto`.
 5. The wiki: follow step 3 of `.claude/agents/doc-steward.md` for the same merges (from both developers), and also read the sessions of Lashaw from the last day for decisions he stated (`node scripts/transcripts.mjs search <topic> --days 2`). Wiki changes go in the same PR; `npm run check:wiki` must pass.
-6. The private memory notes of Lashaw in __HOME__/.claude-work/projects/-Users-__MAC_USER__-work-quantum/memory/ (outside the repo, never committed). Check every note created in the last 2 days (`find . -name \*.md -Btime -2d`) plus the 10 with the oldest modification time (`ls -tr`) against the repo and gh:
+6. The private memory notes of Lashaw in __HOME__/.claude-work/projects/-Users-__MAC_USER__-work-__WORK_REPO__/memory/ (outside the repo, never committed). Check every note created in the last 2 days (`find . -name \*.md -Btime -2d`) plus the 10 with the oldest modification time (`ls -tr`) against the repo and gh:
    - wrong or stale: fix it, or delete it and its MEMORY.md line;
    - a dated snapshot of a topic another note covers: fold it into that note and delete it;
    - a shared decision or trap (not a personal preference or a fact about this Mac): put it on a wiki page in the PR of this run and delete the note once the PR is queued;

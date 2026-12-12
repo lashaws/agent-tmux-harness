@@ -79,7 +79,7 @@ with your home folder written as `__HOME__` so a different macOS user name still
 |---|---|
 | `bash claude/harness.sh capture` | Copies the live files into `claude/home/`, then scans them with gitleaks. Run it after changing the harness, then commit. |
 | `bash claude/harness.sh diff` | Shows what differs between this machine and the repo (exit 1 if anything does). |
-| `bash claude/harness.sh install` | Copies `claude/home/` onto this machine, backing up each replaced file to `~/.claude-harness-backup/<time>/`; relinks the work account's shared `your-turn`, `rate` and `sleep`; adds the `claude.zsh` source line to `~/.zshrc`; loads the doc-steward agent if `~/work/trueage` exists; installs each account's enabled plugins. Safe to re-run. |
+| `bash claude/harness.sh install` | Copies `claude/home/` onto this machine, backing up each replaced file to `~/.claude-harness-backup/<time>/`; relinks the work account's shared `your-turn`, `rate` and `sleep`; adds the `claude.zsh` source line to `~/.zshrc`; loads the doc-steward agent if the work repo is checked out under `~/work`; installs each account's enabled plugins. Safe to re-run. |
 
 This repo is public, so capture also keeps private context out of it:
 

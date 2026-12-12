@@ -34,7 +34,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "$HOME/.claude-work/hooks/trueage-auto-tidy.sh",
+            "command": "$HOME/.claude-work/hooks/__WORK_APP__-auto-tidy.sh",
             "timeout": 90
           },
           {

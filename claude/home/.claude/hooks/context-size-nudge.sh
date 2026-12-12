@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Stop hook (personal config) — tell Lashaw when this session's context has grown large.
-# Ported from trueage's .claude/hooks/context-size-nudge.sh (#3606), minus its handoff soft-stop.
+# Ported from __WORK_APP__'s .claude/hooks/context-size-nudge.sh (#3606), minus its handoff soft-stop.
 #
 # Why: every turn re-reads the whole context, so a turn costs more as the session grows. Only
 # Lashaw can start a fresh session or /compact, so the message goes to them (systemMessage),

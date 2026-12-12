@@ -51,4 +51,4 @@ link .gemini/skills/visual ../../.claude/skills/visual
 # Shell and scheduler wiring
 .zsh/claude.zsh
 .zsh/your-turn-watch.zsh
-Library/LaunchAgents/com.lashaw.trueage-doc-steward.plist
+Library/LaunchAgents/com.lashaw.__WORK_APP__-doc-steward.plist

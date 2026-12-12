@@ -12,7 +12,7 @@
   fleet mark    <manifest> <name> <state>    manual override (pending|running|done|released)
 
 Manifest (manifest.json; prompts/ beside it):
-  {"repo": "~/work/quantum", "window": "home:1", "max_running": 6,
+  {"repo": "~/work/__WORK_REPO__", "window": "home:1", "max_running": 6,
    "gates": {"usage_5h": 80, "usage_7d": 90, "max_waiting": 2, "load_per_cpu": 0.8, "min_free_gb": 2},
    "steps": {"<name>": {"prompt": "prompts/<name>.txt", "blocked_by": ["<step>", ...],
                         "touches": ["apps/web/**", "packages/db/*"]}}}
@@ -58,7 +58,7 @@ from zoneinfo import ZoneInfo
 
 CFG = Path.home() / ".claude-work"
 LOG = Path.home() / ".claude" / "logs" / "fleet.log"
-GH_REPO = "__WORK_GH_ORG__/quantum"
+GH_REPO = "__WORK_GH_ORG__/__WORK_REPO__"
 STATES = ("pending", "running", "done", "released")
 MAX_PANES = 9
 DENVER = ZoneInfo("America/Denver")

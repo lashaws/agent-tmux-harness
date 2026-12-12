@@ -10,7 +10,8 @@
 # This repo is PUBLIC, so capture also keeps private context out of it:
 #   - the auto-mode classifier key is dropped from every settings.json (install keeps the machine's own);
 #   - every `real<TAB>placeholder` line in ~/.claude/local/public-scrub.tsv (local, never captured)
-#     is swapped real -> placeholder in text files; install swaps them back when the map exists;
+#     is swapped real -> placeholder in text files and in file paths (manifest.txt holds the placeholder
+#     paths); install swaps them back and refuses to run without the map;
 #   - a leak gate scans the whole repo for the map's real values and fails capture if any remain.
 # A fresh Mac needs its own auto-mode block and its own public-scrub.tsv. HARNESS_TARGET=<dir> makes
 # install copy only the files, into <dir> (for testing).
@@ -25,8 +26,9 @@ REPO_ROOT="$(cd "$HERE/.." && pwd -P)"
 AMK="auto""Mode"
 SCRUB_MAP="${HARNESS_SCRUB_MAP:-$HOME/.claude/local/public-scrub.tsv}"
 
-entries() { grep -vE '^[[:space:]]*(#|$)' "$MANIFEST" | grep -v '^link ' || true; }
-links()   { grep '^link ' "$MANIFEST" | cut -d' ' -f2- || true; }
+# The manifest holds scrubbed paths (placeholders for private names); entries() and links() give the live ones.
+entries() { { grep -vE '^[[:space:]]*(#|$)' "$MANIFEST" | grep -v '^link ' || true; } | livepath; }
+links()   { { grep '^link ' "$MANIFEST" | cut -d' ' -f2- || true; } | livepath; }
 
 # copy_tree <from-root> <to-root> — every manifest entry, mirrored (stale files in <to> removed)
 copy_tree() {
@@ -52,7 +54,27 @@ swap() {
   done
 }
 
-# scrub <dir> fwd|rev — literal real<->placeholder swap from the scrub map, longest first, text files only
+# livepath — stdin lines, placeholders swapped back to real names (the manifest's paths -> this machine's)
+livepath() {
+  if [ -f "$SCRUB_MAP" ]; then python3 -I -c '
+import sys
+pairs = []
+for line in open(sys.argv[1], encoding="utf-8"):
+    line = line.rstrip("\n")
+    if not line.strip() or line.lstrip().startswith("#"):
+        continue
+    real, ph = line.split("\t")
+    pairs.append((ph, real))
+pairs.sort(key=lambda p: -len(p[0]))
+for line in sys.stdin:
+    for a, c in pairs:
+        line = line.replace(a, c)
+    sys.stdout.write(line)
+' "$SCRUB_MAP"; else cat; fi
+}
+
+# scrub <dir> fwd|rev — literal real<->placeholder swap from the scrub map, longest first, in text files
+# and in file and folder names
 scrub() {
   [ -f "$SCRUB_MAP" ] || return 0
   python3 -I -c '
@@ -79,6 +101,13 @@ for d, _, files in os.walk(root):
             o = o.replace(a.encode(), c.encode())
         if o != b:
             open(f, "wb").write(o)
+for d, dirs, files in os.walk(root, topdown=False):
+    for n in files + dirs:
+        m = n
+        for a, c in pairs:
+            m = m.replace(a, c)
+        if m != n:
+            os.rename(os.path.join(d, n), os.path.join(d, m))
 ' "$SCRUB_MAP" "$1" "$2"
 }
 
@@ -108,6 +137,7 @@ leak_gate() {
     # file:line only, so the log never prints the secret itself
     if grep -rnIiF "${pats[@]}" "$REPO_ROOT" --exclude-dir=.git | cut -d: -f1,2 | sed 's/^/  leak: /' | grep .; then hits=1; fi
   fi
+  if [ "${#pats[@]}" -gt 0 ] && (cd "$REPO_ROOT" && find . -not -path './.git/*') | grep -iF "${pats[@]}" | sed 's/^/  leak (path): /' | grep .; then hits=1; fi
   while IFS= read -r f; do
     if jq -e --arg k "$AMK" 'has($k)' "$f" >/dev/null 2>&1; then echo "  leak: auto-mode key in $f"; hits=1; fi
   done < <(find "$REPO_HOME" -type f -name settings.json)
@@ -128,7 +158,7 @@ cmd_capture() {
   touch "$CAP_MARK"
   copy_tree "$HOME" "$CAP_SNAP"
   cp -p "$HERE/tests/test_harness.py" "$CAP_TESTS/"
-  if ! HARNESS_BIN="$CAP_SNAP/.claude/bin" python3 -I "$CAP_TESTS/test_harness.py" > "$CAP_LOG" 2>&1; then
+  if ! HARNESS_SH="$HERE/harness.sh" HARNESS_BIN="$CAP_SNAP/.claude/bin" python3 -I "$CAP_TESTS/test_harness.py" > "$CAP_LOG" 2>&1; then
     grep -v '^PASS' "$CAP_LOG" >&2 || true
     local e changed=""
     while IFS= read -r e; do
@@ -163,6 +193,8 @@ cmd_diff() {
 
 cmd_install() {
   local stage backup changed=0 f rel live target path
+  # Without the map, placeholder names and values (e.g. __WORK_APP__) would be installed as-is.
+  [ -f "$SCRUB_MAP" ] || { echo "No scrub map at $SCRUB_MAP: install would write placeholder names and values. Create it (real<TAB>placeholder per line) first." >&2; exit 1; }
   stage="$(mktemp -d)"; backup="${HARNESS_TARGET:-$HOME}/.claude-harness-backup/$(date +%Y%m%d-%H%M%S)"
   cp -Rp "$REPO_HOME/." "$stage/"
   swap "$stage" "$PLACEHOLDER" "$HOME"
@@ -222,11 +254,14 @@ cmd_install() {
     echo "  added the claude.zsh source line to ~/.zshrc"
   fi
 
-  # Weekday doc-steward run for trueage, only where trueage is checked out.
-  local plist="$HOME/Library/LaunchAgents/com.lashaw.trueage-doc-steward.plist"
-  if [ -f "$plist" ] && [ -d "$HOME/work/trueage" ]; then
+  # Weekday doc-steward run for the work repo, only where it is checked out: the manifest's
+  # *-doc-steward.plist names the label, and the repo is the label minus com.lashaw. and -doc-steward.
+  local plist label proj
+  plist="$HOME/$(entries | grep -E '^Library/LaunchAgents/.*-doc-steward\.plist$' | head -1)"
+  label="$(basename "$plist" .plist)"; proj="${label#com.lashaw.}"; proj="${proj%-doc-steward}"
+  if [ -f "$plist" ] && [ -d "$HOME/work/$proj" ]; then
     mkdir -p "$HOME/.claude-work/scheduled/logs"
-    if ! launchctl print "gui/$(id -u)/com.lashaw.trueage-doc-steward" >/dev/null 2>&1; then
+    if ! launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1; then
       launchctl bootstrap "gui/$(id -u)" "$plist" && echo "  doc-steward launch agent loaded"
     fi
   fi

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Lashaw's personal SessionStart hook (not shared with other developers): in a trueage
+# Lashaw's personal SessionStart hook (not shared with other developers): in a __WORK_APP__
 # checkout, run the repo's own post-merge cleanup instead of only reporting it.
 # scripts/git-tidy.sh deletes only branches whose PR merged and worktrees that are clean,
 # and never the current branch, main, or the primary worktree.
@@ -12,10 +12,10 @@
 # once. A lock keeps two sessions starting together from tidying at the same time.
 
 dir="${CLAUDE_PROJECT_DIR:-$PWD}"
-git -C "$dir" remote get-url origin 2>/dev/null | grep -q -E '__WORK_GH_ORG__/(quantum|trueage)(\.git)?$' || exit 0
+git -C "$dir" remote get-url origin 2>/dev/null | grep -q -E '__WORK_GH_ORG__/(__WORK_REPO__|__WORK_APP__)(\.git)?$' || exit 0
 [ -x "$dir/scripts/git-tidy.sh" ] || exit 0
 
-state="$HOME/.claude-work/state/trueage-auto-tidy"
+state="$HOME/.claude-work/state/__WORK_APP__-auto-tidy"
 mkdir -p "$state"
 lock="$state/lock"
 last="$state/last-result"
