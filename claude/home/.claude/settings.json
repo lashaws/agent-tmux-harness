@@ -235,6 +235,16 @@
         "hooks": [
           {
             "type": "command",
+            "command": "$HOME/.claude/hooks/bash-guards.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
             "command": "$HOME/.claude/hooks/stamp-app-launch.sh",
             "timeout": 5
           }

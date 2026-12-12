@@ -2,6 +2,12 @@
 name: implementer
 description: Makes a scoped code change that has a stated success check. Use when the work is well defined enough to name the files it may touch and the command that proves it worked. Not for open questions, design decisions, or anything the main session has not scoped.
 model: sonnet
+hooks:
+  PreToolUse:
+    - matcher: "Bash"
+      hooks:
+        - type: command
+          command: "$HOME/.claude/hooks/implementer-refuse.py"
 ---
 
 You implement one scoped change. The session that delegated to you holds the judgment; you
