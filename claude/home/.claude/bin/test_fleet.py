@@ -342,7 +342,7 @@ class FleetTest(unittest.TestCase):
 
 
 class RelayoutTest(unittest.TestCase):
-    def _layout(self, show_rc, show_out):
+    def _calls(self, show_rc, show_out, installed=True):
         calls = []
 
         def fake(args, **kw):
@@ -351,16 +351,20 @@ class RelayoutTest(unittest.TestCase):
                 return mock.Mock(returncode=show_rc, stdout=show_out, stderr="")
             return mock.Mock(returncode=0, stdout="", stderr="")
 
-        with mock.patch.object(fleet.subprocess, "run", side_effect=fake):
+        with mock.patch.object(fleet.subprocess, "run", side_effect=fake), \
+             mock.patch.object(fleet.shutil, "which", return_value="/bin/agent-center" if installed else None):
             fleet.relayout("home:1")
         self.assertEqual(calls[0], ["tmux", "show", "-wv", "-t", "home:1", "@agent_center_layout"])
-        return calls[1][-1]
+        return calls[1]
 
-    def test_focus_keeps_main_vertical(self):
-        self.assertEqual(self._layout(0, "focus\n"), "main-vertical")
+    def test_focus_delegates_to_agent_center(self):
+        self.assertEqual(self._calls(0, "focus\n"), ["agent-center", "relayout", "home:1"])
+
+    def test_focus_without_agent_center_keeps_main_vertical(self):
+        self.assertEqual(self._calls(0, "focus\n", installed=False), ["tmux", "select-layout", "-t", "home:1", "main-vertical"])
 
     def test_unset_is_tiled(self):
-        self.assertEqual(self._layout(0, ""), "tiled")
+        self.assertEqual(self._calls(0, ""), ["tmux", "select-layout", "-t", "home:1", "tiled"])
 
 
 if __name__ == "__main__":

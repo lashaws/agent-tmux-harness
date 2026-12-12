@@ -47,6 +47,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -86,11 +87,14 @@ def run(args, cwd=None, env=None):
 
 
 def relayout(window, check=True):
-    """Tidy a window's panes: main-vertical if agent-center marked it `focus`, else tiled.
+    """Tidy a window's panes. A window agent-center marked `focus` is laid out by `agent-center relayout`
+    (main-vertical if that tool isn't on PATH); any other window is tiled.
     check=False is for cosmetic calls (the window may be gone): no error is raised."""
     r = subprocess.run(["tmux", "show", "-wv", "-t", window, "@agent_center_layout"], capture_output=True, text=True)
-    layout = "main-vertical" if r.returncode == 0 and r.stdout.strip() == "focus" else "tiled"
-    args = ["tmux", "select-layout", "-t", window, layout]
+    if r.returncode == 0 and r.stdout.strip() == "focus":
+        args = ["agent-center", "relayout", window] if shutil.which("agent-center") else ["tmux", "select-layout", "-t", window, "main-vertical"]
+    else:
+        args = ["tmux", "select-layout", "-t", window, "tiled"]
     if check:
         run(args)
     else:
