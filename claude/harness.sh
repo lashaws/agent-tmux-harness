@@ -11,7 +11,7 @@
 #   - the auto-mode classifier key is dropped from every settings.json (install keeps the machine's own);
 #   - every `real<TAB>placeholder` line in ~/.claude/local/public-scrub.tsv (local, never captured)
 #     is swapped real -> placeholder in text files and in file paths (manifest.txt holds the placeholder
-#     paths); install swaps them back when the map exists;
+#     paths); install swaps them back and refuses to run without the map;
 #   - a leak gate scans the whole repo for the map's real values and fails capture if any remain.
 # A fresh Mac needs its own auto-mode block and its own public-scrub.tsv. HARNESS_TARGET=<dir> makes
 # install copy only the files, into <dir> (for testing).
@@ -193,6 +193,8 @@ cmd_diff() {
 
 cmd_install() {
   local stage backup changed=0 f rel live target path
+  # Without the map, placeholder names and values (e.g. __WORK_APP__) would be installed as-is.
+  [ -f "$SCRUB_MAP" ] || { echo "No scrub map at $SCRUB_MAP: install would write placeholder names and values. Create it (real<TAB>placeholder per line) first." >&2; exit 1; }
   stage="$(mktemp -d)"; backup="${HARNESS_TARGET:-$HOME}/.claude-harness-backup/$(date +%Y%m%d-%H%M%S)"
   cp -Rp "$REPO_HOME/." "$stage/"
   swap "$stage" "$PLACEHOLDER" "$HOME"
