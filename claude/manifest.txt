@@ -33,6 +33,7 @@
 .claude-work/themes
 .claude-work/scheduled/doc-steward.sh
 link .claude-work/bin/your-turn ../../.claude/bin/your-turn
+link .claude-work/bin/fleet ../../.claude/bin/fleet
 link .claude-work/skills/rate ../../.claude/skills/rate
 link .claude-work/skills/sleep ../../.claude/skills/sleep
 link .claude-work/skills/agent-browser ../../.claude/skills/agent-browser
