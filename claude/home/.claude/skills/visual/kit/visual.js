@@ -252,7 +252,8 @@
       [0.5, 1, 2].forEach(function (s) { make('option', { value: s, text: s + 'x' }, sp).selected = s === 1; });
       var toggle = function () { if (f.playing) f.pause(); else f.play(); };
       play.onclick = toggle;
-      scrub.oninput = function () { f.pause(); f.seek(scrub.value / 1000 * f.duration); };
+      // Read the target before pause(): pause() re-renders the views, which writes the current time back into scrub.value.
+      scrub.oninput = function () { var v = +scrub.value; f.pause(); f.seek(v / 1000 * f.duration); };
       sp.onchange = function () { f.speed = +sp.value; };
       f.views.push(function () {
         var lab = f.playing ? 'Pause' : 'Play';
