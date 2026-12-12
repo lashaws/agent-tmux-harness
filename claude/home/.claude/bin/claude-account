@@ -356,8 +356,10 @@ def main():
         if not accts:
             sys.exit("claude-account: no accounts")
         sel, _ = selected(accts)
-        names = [n for n, _ in accts]
-        nxt = names[(names.index(sel[0]) + 1) % len(names)] if sel else names[0]
+        names = [n for n, _ in accts if n not in MANUAL]  # manual accounts are only ever pinned by name (`use`)
+        if not names:
+            sys.exit("claude-account: next: every account is manual; pin one with `use <name>`")
+        nxt = names[(names.index(sel[0]) + 1) % len(names)] if sel and sel[0] in names else names[0]
         write_mode(nxt)
         print("pinned %s (%s)" % (nxt, email_of(find(accts, nxt)[1])))
     elif cmd == "login":

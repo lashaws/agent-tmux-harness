@@ -1,0 +1,493 @@
+#!/usr/bin/env python3
+"""Run a fleet of Claude sessions as tmux panes from a manifest; push-based, no polling.
+
+  fleet launch  <manifest> [--dry-run]       open every pending step whose blockers are all
+                                             released and that passes the launch checks (below)
+  fleet release <manifest> <name> <pr>... [--no-pr]
+                                             verify each PR is MERGED, refuse if the session waits
+                                             on Lashaw (👤), kill its pane, git-tidy, mark released,
+                                             then launch whatever is now unblocked
+  fleet status  <manifest>                   table of steps, with why each ready step is held, and
+                                             the deferred relaunch time if one is set
+  fleet mark    <manifest> <name> <state>    manual override (pending|running|done|released)
+
+Manifest (manifest.json; prompts/ beside it):
+  {"repo": "~/work/quantum", "window": "home:1", "max_running": 6,
+   "gates": {"usage_5h": 80, "usage_7d": 90, "max_waiting": 2, "load_per_cpu": 0.8, "min_free_gb": 2},
+   "steps": {"<name>": {"prompt": "prompts/<name>.txt", "blocked_by": ["<step>", ...],
+                        "touches": ["apps/web/**", "packages/db/*"]}}}
+`max_running` and `gates` are optional (defaults shown; max_running defaults to 8). An unknown key
+under `gates` is an error.
+
+Launch checks: a pending step with every blocker released opens only if all pass, evaluated in this
+order; `held <name>: <reason>` names the first that fails.
+  1 ceiling  running steps < max_running (hard cap)
+  2 usage    5h used < gates.usage_5h and 7d used < gates.usage_7d for the account of the config
+             dir the panes run under (~/.claude-work), read from claude-account's usage records.
+             Unreadable usage is an error (exit 1), never 0%.
+  3 waiting  running steps whose session-state starts with 👤 < gates.max_waiting
+  4 machine  1-min load / CPUs <= gates.load_per_cpu and free+inactive memory >= gates.min_free_gb
+  5 touches  the step's `touches` globs (expanded against `git ls-files`) share no file with a
+             running step's. A step with no `touches` makes no claim and is never held by this.
+Anti-stall: with no step running, checks 3 and 4 are skipped, so a fleet can always start.
+
+Deferred relaunch: when a step is held only because of usage, one detached `fleet launch` is
+scheduled at the later blocking reset + 2 minutes (pid and time in the state file under
+"deferred"; it replaces any earlier one). That timer is the only wait; there is no polling.
+
+State: .fleet-state.json beside the manifest (step entries, plus "deferred"). A step's tmux pane, worktree and session name
+are all the step name. The prompt file's text is passed to claude unchanged.
+Panes tile in `window`; past 9 panes a step opens in a new window of the same tmux session.
+Any failure: exit 1, reason on stderr and in ~/.claude/logs/fleet.log, macOS notification.
+"""
+import fnmatch
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+CFG = Path.home() / ".claude-work"
+LOG = Path.home() / ".claude" / "logs" / "fleet.log"
+GH_REPO = "__WORK_GH_ORG__/quantum"
+STATES = ("pending", "running", "done", "released")
+MAX_PANES = 9
+DENVER = ZoneInfo("America/Denver")
+DEFAULT_MAX_RUNNING = 8
+DEFAULT_GATES = {"usage_5h": 80, "usage_7d": 90, "max_waiting": 2, "load_per_cpu": 0.8, "min_free_gb": 2}
+DEFER_SLACK = 120  # seconds after the blocking reset
+
+
+class FleetError(Exception):
+    pass
+
+
+def log(msg):
+    line = f"{time.strftime('%Y-%m-%d %H:%M:%S %Z')} {msg}"
+    print(line, flush=True)
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with LOG.open("a") as f:
+        f.write(line + "\n")
+
+
+def run(args, cwd=None, env=None):
+    r = subprocess.run(args, cwd=cwd, capture_output=True, text=True, env=env)
+    if r.returncode != 0:
+        raise FleetError(f"{' '.join(args)} exited {r.returncode}: {r.stderr.strip() or r.stdout.strip()}")
+    return r.stdout
+
+
+def load_manifest(path):
+    path = Path(path).resolve()
+    m = json.loads(path.read_text())
+    for key in ("repo", "window", "steps"):
+        if key not in m:
+            raise FleetError(f"{path}: missing '{key}'")
+    if "deferred" in m["steps"]:
+        raise FleetError(f"{path}: 'deferred' is reserved in the state file; rename that step")
+    m.setdefault("max_running", DEFAULT_MAX_RUNNING)
+    gates = m.get("gates", {})
+    for k in gates:
+        if k not in DEFAULT_GATES:
+            raise FleetError(f"{path}: unknown key '{k}' under gates (known: {', '.join(DEFAULT_GATES)})")
+    m["gates"] = {**DEFAULT_GATES, **gates}
+    for name, step in m["steps"].items():
+        for b in step.get("blocked_by", []):
+            if b not in m["steps"]:
+                raise FleetError(f"step {name} is blocked by unknown step {b}")
+    m["_dir"] = path.parent
+    m["_path"] = path
+    m["_repo"] = Path(m["repo"]).expanduser()
+    return m
+
+
+def state_path(m):
+    return m["_dir"] / ".fleet-state.json"
+
+
+def load_state(m):
+    p = state_path(m)
+    s = json.loads(p.read_text()) if p.exists() else {}
+    for name in m["steps"]:
+        s.setdefault(name, {"state": "pending", "pane": None, "prs": [], "started": None, "released": None})
+    return s
+
+
+def save_state(m, s):
+    state_path(m).write_text(json.dumps(s, indent=2) + "\n")
+
+
+def outstanding(m, s, name):
+    return [b for b in m["steps"][name].get("blocked_by", []) if s[b]["state"] != "released"]
+
+
+def running_names(m, s):
+    return [n for n in m["steps"] if s[n]["state"] == "running"]
+
+
+def fmt_denver(ts):
+    d = datetime.fromtimestamp(ts, DENVER)
+    fmt = "%-I:%M %p %Z" if d.date() == datetime.now(DENVER).date() else "%a %-I:%M %p %Z"
+    return d.strftime(fmt)
+
+
+def account_name():
+    """Account of the config dir the panes run under. An unlisted dir is matched by sign-in email."""
+    ca = load_ca()
+    accts = ca.accounts()
+    os.environ["CLAUDE_CONFIG_DIR"] = str(CFG)  # current_name reads it; fleet is a one-shot process
+    name = ca.current_name(accts)
+    if name:
+        return name
+    email = ca.email_of(str(CFG.resolve()))
+    same = [n for n, d in accts if ca.email_of(d) == email]
+    if len(same) != 1:
+        raise FleetError(f"cannot tell which claude-account entry {CFG} belongs to (signed in as {email}; "
+                         f"matching accounts: {same or 'none'}); list it in ~/.claude/local/accounts.tsv")
+    return same[0]
+
+
+def load_ca():
+    loader = importlib.machinery.SourceFileLoader("claude_account", str(Path.home() / ".claude/bin/claude-account"))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("claude_account", loader))
+    loader.exec_module(mod)
+    return mod
+
+
+def usage_windows():
+    """[(label, used %, reset epoch or None)] for the panes' account; error if there is no record."""
+    ca = load_ca()
+    name = account_name()
+    rec = ca.usage(name)
+    if not rec:
+        raise FleetError(f"no usage record for account {name} (~/.claude/state/claude-account/usage-{name}.json)")
+    ws = ca.windows(rec, time.time())
+    if not ws:
+        raise FleetError(f"usage record for account {name} has no 5h or 7d reading")
+    return ws
+
+
+def waiting_names(m, s):
+    """Running steps whose session waits on Lashaw (token starts with 👤)."""
+    out = []
+    for n in running_names(m, s):
+        sess = session_file(n)
+        if sess is not None and session_state(sess["sessionId"]).startswith("👤"):
+            out.append(n)
+    return out
+
+
+def machine_load():
+    """(1-min load per CPU, free+inactive memory in GiB)."""
+    load = os.getloadavg()[0] / (os.cpu_count() or 1)
+    out = run(["vm_stat"])
+    size = int(re.search(r"page size of (\d+) bytes", out).group(1))
+    pages = sum(int(re.search(rf"Pages {k}:\s+(\d+)", out).group(1)) for k in ("free", "inactive"))
+    return load, pages * size / 2**30
+
+
+def ls_files(repo):
+    return run(["git", "-C", str(repo), "ls-files"]).splitlines()
+
+
+def glob_re(g):
+    out, i = "", 0
+    while i < len(g):
+        if g.startswith("**/", i):
+            out, i = out + "(?:.*/)?", i + 3
+        elif g.startswith("**", i):
+            out, i = out + ".*", i + 2
+        elif g[i] == "*":
+            out, i = out + "[^/]*", i + 1
+        elif g[i] == "?":
+            out, i = out + "[^/]", i + 1
+        else:
+            out, i = out + re.escape(g[i]), i + 1
+    return re.compile(out + r"\Z")
+
+
+def expand(globs, files):
+    rs = [glob_re(g) for g in globs]
+    return {f for f in files if any(r.match(f) for r in rs)}
+
+
+def fmt_window(label, pct, reset):
+    return f"{label} {pct:.0f}% used" + (f", resets {fmt_denver(reset)}" if reset else "")
+
+
+def evaluate(m, s):
+    """([admitted step names], [(name, reason, usage_resets or None)]) for pending steps with blockers released.
+
+    Checks run in order ceiling, usage, waiting, machine, touches; the first that holds a step is its
+    reason. Admitted steps count as running for the checks of the steps after them.
+    """
+    g = m["gates"]
+    ready = [n for n in m["steps"] if s[n]["state"] == "pending" and not outstanding(m, s, n)]
+    running = running_names(m, s)
+    admitted, held = [], []
+    cache = {}
+
+    def once(key, fn):
+        if key not in cache:
+            cache[key] = fn()
+        return cache[key]
+
+    for n in ready:
+        active = running + admitted
+        if len(active) >= m["max_running"]:
+            held.append((n, f"ceiling: {len(active)} running, max_running {m['max_running']}", None))
+            continue
+        blocking = [w for w in once("usage", usage_windows)
+                    if w[0] == "blocked" or (w[0] == "5h" and w[1] >= g["usage_5h"]) or (w[0] == "7d" and w[1] >= g["usage_7d"])]
+        if blocking:
+            held.append((n, "usage: " + "; ".join(fmt_window(*w) for w in blocking), blocking))
+            continue
+        if active:  # anti-stall: checks 3 and 4 only matter while something runs
+            waiting = once("waiting", lambda: waiting_names(m, s))
+            if len(waiting) >= g["max_waiting"]:
+                held.append((n, f"waiting: {len(waiting)} sessions wait on Lashaw ({', '.join(waiting)}), max_waiting {g['max_waiting']}", None))
+                continue
+            load, free = once("machine", machine_load)
+            if load > g["load_per_cpu"]:
+                held.append((n, f"machine: load {load:.2f} per CPU > {g['load_per_cpu']}", None))
+                continue
+            if free < g["min_free_gb"]:
+                held.append((n, f"machine: {free:.1f} GB free+inactive < {g['min_free_gb']} GB", None))
+                continue
+        mine = m["steps"][n].get("touches")
+        if mine:
+            files = once("files", lambda: ls_files(m["_repo"]))
+            mine_set = expand(mine, files)
+            clash = next(((o, sorted(mine_set & expand(m["steps"][o]["touches"], files))) for o in active
+                          if m["steps"][o].get("touches") and mine_set & expand(m["steps"][o]["touches"], files)), None)
+            if clash:
+                held.append((n, f"touches: overlaps {clash[0]} on {clash[1][0]}", None))
+                continue
+        admitted.append(n)
+    return admitted, held
+
+
+def launchable(m, s):
+    return evaluate(m, s)[0]
+
+
+def defer_time(held):
+    """Epoch to relaunch: the later blocking reset + 2 min, for steps held by usage; None if none."""
+    windows = [w for _, _, ws in held if ws for w in ws]
+    if not windows:
+        return None
+    resets = [w[2] for w in windows if w[2]]
+    if not resets:
+        raise FleetError("held by usage but no blocking window has a reset time; cannot schedule a relaunch")
+    return max(resets) + DEFER_SLACK
+
+
+def ps_field(pid, field):
+    r = subprocess.run(["ps", "-o", f"{field}=", "-p", str(pid)], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def spawn_deferred(m, at):
+    """Start the detached timer; returns the record that identifies exactly this process."""
+    delay = max(0, int(at - time.time()))
+    me = shlex.quote(str(Path(__file__).resolve()))
+    manifest = shlex.quote(str(m["_path"]))
+    script = f"sleep {delay}; exec {me} launch {manifest}"
+    with LOG.open("a") as logf:
+        p = subprocess.Popen(["sh", "-c", script], start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=logf, stderr=logf)
+    lstart = ps_field(p.pid, "lstart")
+    if not lstart:
+        raise FleetError(f"deferred launch pid {p.pid} is not running right after spawn; cannot record it")
+    return {"pid": p.pid, "cmd": f"sh -c {script}", "lstart": lstart}
+
+
+def kill_if_ours(old):
+    """SIGTERM an earlier deferred launch only if the pid's full command line and start time both match
+    what spawn_deferred recorded. Anything else is skipped and logged."""
+    pid = old.get("pid")
+    if not (old.get("cmd") and old.get("lstart")):
+        log(f"deferred pid {pid}: record has no command/start time; not killing")
+        return False
+    cmd, lstart = ps_field(pid, "command"), ps_field(pid, "lstart")
+    if cmd == old["cmd"] and lstart == old["lstart"]:
+        os.kill(pid, signal.SIGTERM)
+        return True
+    log(f"deferred pid {pid} is gone or no longer ours (command {cmd!r}, started {lstart!r}); not killing")
+    return False
+
+
+def schedule_deferred(m, s, at):
+    old = s.get("deferred")
+    if old and old["pid"] != os.getpid() and kill_if_ours(old):
+        log(f"cancelled earlier deferred launch (pid {old['pid']})")
+    rec = spawn_deferred(m, at)
+    s["deferred"] = {**rec, "at": int(at)}
+    save_state(m, s)
+    log(f"deferred launch scheduled for {fmt_denver(at)} (pid {rec['pid']})")
+
+
+def now():
+    return time.strftime("%Y-%m-%d %H:%M")
+
+
+def open_pane(m, name, prompt_file):
+    repo = m["_repo"]
+    cmd = (f"zsh -lic 'export CLAUDE_CONFIG_DIR=$HOME/.claude-work; "
+           f"claude --worktree {name} -n {name} \"$(cat {shlex.quote(str(prompt_file))})\"; exec zsh -l'")
+    window = m["window"]
+    session = window.split(":")[0]
+    r = subprocess.run(["tmux", "display", "-p", "-t", window, "#{window_panes}"], capture_output=True, text=True)
+    if r.returncode == 0 and int(r.stdout.strip()) < MAX_PANES:
+        run(["tmux", "select-layout", "-t", window, "tiled"])
+        pane = run(["tmux", "split-window", "-d", "-P", "-F", "#{pane_id}", "-t", window, "-c", str(repo), cmd]).strip()
+        run(["tmux", "select-layout", "-t", window, "tiled"])
+    else:
+        pane = run(["tmux", "new-window", "-d", "-P", "-F", "#{pane_id}", "-t", f"{session}:", "-n", name, "-c", str(repo), cmd]).strip()
+    return pane
+
+
+def launch(m, s, dry=False):
+    opened = []
+    if s.get("deferred", {}).get("pid") == os.getpid():  # this is the deferred launch itself (exec keeps the pid)
+        s.pop("deferred")
+        if not dry:
+            save_state(m, s)
+    admitted, held = evaluate(m, s)
+    for name in admitted:
+        prompt_file = m["_dir"] / m["steps"][name]["prompt"]
+        if not prompt_file.exists():
+            raise FleetError(f"missing prompt {prompt_file}")
+        if dry:
+            log(f"[dry-run] would open {name} ({prompt_file})")
+        else:
+            s[name].update(state="running", pane=open_pane(m, name, prompt_file), started=now())
+            save_state(m, s)  # per pane, so a later failure keeps what already opened
+            log(f"opened {name} in {s[name]['pane']}")
+        opened.append(name)
+    for name, reason, _ in held:
+        log(f"held {name}: {reason}")
+    at = defer_time(held)
+    if at:
+        if dry:
+            log(f"[dry-run] would schedule a relaunch for {fmt_denver(at)}")
+        else:
+            schedule_deferred(m, s, at)
+    if not opened and not held:
+        log("[dry-run] nothing to open" if dry else "nothing to open")
+    return opened
+
+
+def session_file(name):
+    for p in (CFG / "sessions").glob("*.json"):
+        try:
+            d = json.loads(p.read_text())
+        except json.JSONDecodeError:
+            continue  # mid-write; a live session rewrites it whole
+        if d.get("name") != name:
+            continue
+        try:
+            os.kill(int(d["pid"]), 0)
+        except ProcessLookupError:
+            continue  # leftover file of a dead session
+        return d
+    return None
+
+
+def session_state(session_id):
+    return run([str(Path.home() / ".claude/bin/session-state"), session_id],
+               env=dict(os.environ, CLAUDE_CONFIG_DIR=str(CFG))).strip()
+
+
+def pane_alive(pane):
+    # `tmux display -t <gone pane>` falls back to the current pane, so list instead.
+    return pane in run(["tmux", "list-panes", "-a", "-F", "#{pane_id}"]).split()
+
+
+def verify_merged(prs):
+    for n in prs:
+        d = json.loads(run(["gh", "pr", "view", str(n), "--json", "state,mergedAt", "-R", GH_REPO]))
+        if d.get("state") != "MERGED":
+            raise FleetError(f"PR #{n} is {d.get('state')}, not MERGED; nothing changed")
+
+
+def release(m, s, name, prs, no_pr=False):
+    if name not in m["steps"]:
+        raise FleetError(f"unknown step {name}")
+    if not prs and not no_pr:
+        raise FleetError("release needs at least one PR number, or --no-pr")
+    verify_merged(prs)
+    sess = session_file(name)
+    if sess is not None:
+        token = session_state(sess["sessionId"])
+        if token.startswith("👤"):
+            raise FleetError(f"{name} is waiting on Lashaw ({token}); nothing changed")
+    pane = s[name]["pane"]
+    if pane and pane_alive(pane):
+        run(["tmux", "kill-pane", "-t", pane])
+        subprocess.run(["tmux", "select-layout", "-t", m["window"], "tiled"], capture_output=True)  # cosmetic; the window may be gone
+        log(f"killed pane {pane} of {name}")
+    out = run(["bash", "scripts/git-tidy.sh"], cwd=m["_repo"]).strip().splitlines()
+    log(f"tidy: {out[-1] if out else 'nothing to tidy'}")
+    s[name].update(state="released", prs=sorted(set(s[name]["prs"]) | set(prs)), released=now())
+    save_state(m, s)
+    log(f"released {name} (PRs: {prs or 'none'})")
+    return launch(m, s)
+
+
+def status(m, s):
+    held = {n: r for n, r, _ in evaluate(m, s)[1]}
+    rows = [("step", "state", "blocked by", "held", "pane", "PRs")]
+    for n in m["steps"]:
+        v = s[n]
+        rows.append((n, v["state"], ",".join(outstanding(m, s, n)) or "-", held.get(n, "-"), v["pane"] or "-",
+                     ",".join(f"#{p}" for p in v["prs"]) or "-"))
+    w = [max(len(r[i]) for r in rows) for i in range(6)]
+    for r in rows:
+        print("  ".join(c.ljust(w[i]) for i, c in enumerate(r)).rstrip())
+    if s.get("deferred"):
+        print(f"deferred relaunch: {fmt_denver(s['deferred']['at'])} (pid {s['deferred']['pid']})")
+
+
+def main(argv):
+    flags = {a for a in argv if a.startswith("--")}
+    args = [a for a in argv if not a.startswith("--")]
+    cmd = args[0] if args else ""
+    if cmd not in ("launch", "release", "status", "mark") or len(args) < 2:
+        raise FleetError(__doc__.split("\n\n")[0] + "\n(see the file header)")
+    m = load_manifest(args[1])
+    s = load_state(m)
+    if cmd == "launch":
+        launch(m, s, dry="--dry-run" in flags)
+    elif cmd == "status":
+        status(m, s)
+    elif cmd == "mark":
+        if len(args) != 4 or args[3] not in STATES or args[2] not in m["steps"]:
+            raise FleetError(f"usage: fleet mark <manifest> <step> <{'|'.join(STATES)}>")
+        s[args[2]]["state"] = args[3]
+        save_state(m, s)
+        log(f"marked {args[2]} {args[3]}")
+    else:
+        if len(args) < 3 or not all(a.isdigit() for a in args[3:]):
+            raise FleetError("usage: fleet release <manifest> <step> <pr>... [--no-pr]")
+        release(m, s, args[2], [int(a) for a in args[3:]], no_pr="--no-pr" in flags)
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except Exception as e:  # report any failure loudly, then exit 1
+        print(f"FAIL: {e}", file=sys.stderr)
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        with LOG.open("a") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S %Z')} FAIL: {e}\n")
+        subprocess.run(["osascript", "-e", f'display notification "{str(e)[:180].replace(chr(34), chr(39))}" with title "fleet failed"'])
+        sys.exit(1)
