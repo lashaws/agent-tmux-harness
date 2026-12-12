@@ -1,0 +1,1392 @@
+#!/usr/bin/env python3
+"""agent-center: one terminal screen for every live Claude session, "waiting on you" first.
+
+  agent-center [run]          the TUI (its own tmux session, "command")
+  agent-center open           start the `command` tmux session running the TUI, or switch to it
+  agent-center snapshot --json   one fresh collect, printed as JSON
+  agent-center jump <id>      focus a session's pane (focus layout) or attach a --bg session
+  agent-center status-line    `👤 3 · ● 2 · ⚙ 4 · ⏳ 2` from snapshot.json, for the tmux status bar
+  agent-center ensure         make sure session `command` has a live TUI and a stage pane; never switches a client
+  agent-center back -c <client>   switch that client to the most recently active session that is not `command`
+  agent-center stage          the placeholder pane the TUI swaps live agent panes into (internal)
+  agent-center --version      the Claude Code version(s) seen in session files
+
+Badges, the live-session check and the ask text come from ~/.claude/bin/session-state (imported, not
+re-derived). Config: ~/.claude/local/agent-center.json (machine-only, never in the repo; see config.example.json);
+AGENT_CENTER_CONFIG overrides the path. State: ~/.claude/state/agent-center/{seen,snapshot}.json (AGENT_CENTER_STATE overrides).
+Stdlib only; any failure exits 1 with the reason on stderr.
+"""
+import importlib.machinery
+import atexit
+import contextlib
+import fcntl
+import importlib.util
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import time
+import unicodedata
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+HERE = Path(os.path.realpath(__file__)).parent
+DEFAULT_CONFIG = Path.home() / ".claude/local/agent-center.json"
+SESSION_STATE = Path.home() / ".claude/bin/session-state"
+FLEET = Path.home() / ".claude/bin/fleet"
+MT = ZoneInfo("America/Denver")
+STALE_SNAPSHOT = 30
+FLEET_EVERY = 10
+LANES = ("waiting", "ready", "working", "idle")
+LANE_TITLES = {"waiting": "👤 WAITING ON YOU", "ready": "● READY FOR YOU", "working": "⚙ WORKING", "idle": "✓ IDLE"}
+COMMAND_SESSION = "command"
+BG_KINDS = {"bg", "background"}  # unconfirmed: no --bg session file seen on this machine; any other unseen kind is "desktop"
+
+
+def die(msg: str) -> None:
+    print(f"agent-center: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def state_dir() -> Path:
+    return Path(os.environ.get("AGENT_CENTER_STATE") or Path.home() / ".claude/state/agent-center")
+
+
+def write_json_atomic(path: Path, obj) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(obj))
+    os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------- config
+
+def load_config(path: Path | None = None) -> dict:
+    path = Path(path or os.environ.get("AGENT_CENTER_CONFIG") or DEFAULT_CONFIG)
+    try:
+        raw = json.loads(path.read_text())
+    except OSError as e:
+        die(f"cannot read config {path}: {e.strerror} (copy {HERE / 'config.example.json'} there and edit it)")
+    except ValueError as e:
+        die(f"invalid JSON in config {path}: {e}")
+    accounts = raw.get("accounts") if isinstance(raw, dict) else None
+    if not isinstance(accounts, list) or not accounts:
+        die(f"config {path}: \"accounts\" must be a non-empty list of {{label, config}}")
+    out = []
+    for a in accounts:
+        if not isinstance(a, dict) or not a.get("label") or not a.get("config"):
+            die(f"config {path}: every account needs \"label\" and \"config\": {a!r}")
+        cfg = Path(a["config"]).expanduser()
+        if not cfg.is_dir():
+            die(f"config folder does not exist: {cfg} (account {a['label']!r} in {path})")
+        out.append({"label": a["label"], "config": os.path.abspath(cfg), "real": os.path.realpath(cfg)})
+    fleets = raw.get("fleets", [])
+    if not isinstance(fleets, list):
+        die(f"config {path}: \"fleets\" must be a list of manifest paths")
+    return {"accounts": out, "fleets": [str(Path(f).expanduser()) for f in fleets],
+            "list_width": parse_list_width(raw.get("list_width", "35%"), path),
+            "layouts": parse_layouts(raw.get("layouts", {}), str(path)),
+            "refresh_seconds": float(raw.get("refresh_seconds", 2))}
+
+
+LAYOUT_NAMES = ("even-horizontal", "even-vertical", "main-horizontal", "main-vertical", "tiled")
+DEFAULT_LAYOUTS = {
+    "1": "none", "2": "even-horizontal",
+    "3": {"layout": "main-vertical", "main": "60%"},
+    # 4 panes: a 2x2 grid leaves each pane small, so give the focus pane 55% when the window is tall enough to stack
+    # three on the right (40+ rows), else fall back to the 2x2 grid
+    "4": {"layout": "main-vertical", "main": "55%", "min_rows": 40, "else": "tiled"},
+    "5-6": {"layout": "main-vertical", "main": "50%"},
+    "7-9": "tiled",
+}
+
+
+DEFAULT_MAIN = "50%"  # a main-* layout without `main` always gets this, never whatever the window had last
+
+
+def parse_list_width(v, path) -> str:
+    if not (isinstance(v, str) and re.fullmatch(r"[1-9]\d?%", v)):
+        die(f"config {path}: \"list_width\" must be a percentage like \"35%\", got {v!r}")
+    return v
+
+
+def parse_layout_spec(val, where: str, key) -> dict | None:
+    bad = lambda why: die(f"{where}: layouts[{key!r}] {why}: {val!r}")
+    if val == "none":
+        return None
+    if isinstance(val, str):
+        if val not in LAYOUT_NAMES:
+            bad(f"must be \"none\" or one of {', '.join(LAYOUT_NAMES)}")
+        return {"layout": val, **({"main": DEFAULT_MAIN} if val.startswith("main-") else {})}
+    if not isinstance(val, dict) or not set(val) <= {"layout", "main", "min_rows", "else"} or val.get("layout") not in LAYOUT_NAMES:
+        bad("must be a layout name, \"none\", or {layout, main?, min_rows?, else?}")
+    spec = {"layout": val["layout"]}
+    if "main" in val:
+        if not val["layout"].startswith("main-") or not (isinstance(val["main"], str) and re.fullmatch(r"[1-9]\d?%", val["main"])):
+            bad("\"main\" is a percentage from 1% to 99% and only goes with main-vertical or main-horizontal")
+        spec["main"] = val["main"]
+    elif val["layout"].startswith("main-"):
+        spec["main"] = DEFAULT_MAIN
+    if ("min_rows" in val) != ("else" in val):
+        bad("\"min_rows\" and \"else\" go together")
+    if "min_rows" in val:
+        if not isinstance(val["min_rows"], int) or isinstance(val["min_rows"], bool) or val["min_rows"] < 1 or val["else"] not in LAYOUT_NAMES:
+            bad("\"min_rows\" must be a positive integer and \"else\" a layout name")
+        spec["min_rows"], spec["else"] = val["min_rows"], val["else"]
+    return spec
+
+
+def parse_layouts(raw, where: str) -> dict[int, dict | None]:
+    """{pane count: spec or None (leave alone)}; the user's entries override the defaults count by count."""
+    if not isinstance(raw, dict):
+        die(f"{where}: \"layouts\" must be an object like {{\"2\": \"even-horizontal\", \"5-6\": {{...}}}}")
+    table: dict[int, dict | None] = {}
+    for src in (DEFAULT_LAYOUTS, raw):
+        for key, val in src.items():
+            m = re.fullmatch(r"(\d+)(?:-(\d+))?", str(key))
+            if not m or not 1 <= int(m[1]) <= int(m[2] or m[1]) <= 99:
+                die(f"{where}: layouts key {key!r} must be a pane count N or a range N-M (1..99)")
+            spec = parse_layout_spec(val, where, key)
+            for n in range(int(m[1]), int(m[2] or m[1]) + 1):
+                table[n] = spec
+    return table
+
+
+def pick_layout(table: dict, panes: int, rows: int) -> tuple[str, str | None] | None:
+    """(layout, main size or None), or None to leave the window alone. Counts the table doesn't cover are tiled."""
+    spec = table.get(panes, {"layout": "tiled"})
+    if spec is None:
+        return None
+    if spec.get("min_rows") and rows < spec["min_rows"]:
+        return spec["else"], None
+    return spec["layout"], spec.get("main")
+
+
+def apply_layout(window: str, choice: tuple[str, str | None]) -> None:
+    layout, main = choice
+    main = main or (DEFAULT_MAIN if layout.startswith("main-") else None)  # `else` layouts carry no size of their own
+    if main:
+        tmux("set-option", "-w", "-t", window, "main-pane-width" if layout == "main-vertical" else "main-pane-height", main)
+    tmux("select-layout", "-t", window, layout)
+
+
+def relayout_window(window: str, table: dict) -> str:
+    """Re-apply the count-based layout to a window in the focus layout (`@agent_center_layout` focus, with the focus
+    pane in `@agent_center_focus`); any other window is never touched. Returns what it did, for the log line."""
+    info = tmux("display-message", "-p", "-t", window, "#{@agent_center_layout}\t#{@agent_center_focus}\t#{window_height}")
+    layout, focus, rows = (info.rstrip("\n").split("\t") + ["", "", "0"])[:3]
+    if layout != "focus":
+        return "not a focus window"
+    panes = tmux("list-panes", "-t", window, "-F", "#{pane_id}").split()
+    if focus not in panes:
+        try:
+            loan = json.loads((state_dir() / "loan.json").read_text())
+        except (OSError, ValueError):
+            loan = None
+        if loan and loan.get("agent") == focus and loan.get("home_window") == window:
+            return "focus pane is on loan"  # it comes back to this slot; its absence is not a reason to forget the focus
+        tmux("set-option", "-w", "-u", "-t", window, "@agent_center_layout")
+        tmux("set-option", "-w", "-u", "-t", window, "@agent_center_focus")
+        tmux("select-layout", "-t", window, "tiled")
+        return "focus pane gone: back to tiled"
+    if panes[0] != focus:
+        tmux("swap-pane", "-d", "-s", focus, "-t", panes[0])
+    choice = pick_layout(table, len(panes), int(rows or 0))
+    if choice is None:
+        return "nothing to do"
+    apply_layout(window, choice)
+    return f"{choice[0]} for {len(panes)} panes"
+
+
+def load_session_state():
+    loader = importlib.machinery.SourceFileLoader("session_state", str(SESSION_STATE))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("session_state", loader))
+    loader.exec_module(mod)
+    return mod
+
+
+# ---------------------------------------------------------------- pure helpers
+
+def lane_of(badge: str, updated_ms: int, seen_ms: int) -> str:
+    if badge.startswith("👤"):
+        return "waiting"
+    if badge == "✓ done" and updated_ms > seen_ms:
+        return "ready"
+    if badge.startswith(("⚙", "⏳")):
+        return "working"
+    return "idle"
+
+
+def ask_for(badge: str, pending: dict, items: list[str]) -> str:
+    """The exact ask for a 👤 row: approve prompt > question > your-turn command > the badge itself."""
+    if "approve prompt" in badge:
+        tool = f" · {pending['tool']}({pending['input']})" if pending.get("tool") else ""
+        return "approve prompt" + tool
+    if pending.get("question"):
+        return f'question · "{" ".join(pending["question"].split())}"'
+    if items:
+        return f"your turn · {items[0]}"
+    return badge
+
+
+def open_items(cfg: Path, session: str) -> list[str]:
+    try:
+        lines = (Path(cfg) / "pending" / f"{session}.jsonl").read_text().splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(e, dict) and e.get("status") == "open":
+            out.append(" ".join(str(e.get("cmd", "")).split()))
+    return out
+
+
+def kind_of(entry: dict, pane_exists: bool | None, tmux_down: bool = False) -> str:
+    if entry.get("tmux"):
+        return "tmux down" if tmux_down else "tmux" if pane_exists else "pane gone"
+    if entry.get("kind") in BG_KINDS:
+        return "bg"
+    return "desktop"
+
+
+def count_line(rows: list[dict]) -> str:
+    n = {"👤": 0, "●": 0, "⚙": 0, "⏳": 0}
+    for r in rows:
+        if r["lane"] == "waiting":
+            n["👤"] += 1
+        elif r["lane"] == "ready":
+            n["●"] += 1
+        elif r["lane"] == "working":
+            n["⏳" if r["badge"].startswith("⏳") else "⚙"] += 1
+    parts = [f"{k} {v}" for k, v in n.items() if v]
+    return " · ".join(parts) or "✓"
+
+
+def fleet_rows(manifest: str, fleet_bin: Path | None = None) -> dict:
+    """Run `fleet status <manifest>` and parse its table; a failure becomes the fleet's "error" line."""
+    fleet_bin = fleet_bin or FLEET
+    out = {"manifest": manifest, "name": Path(manifest).parent.name or manifest, "error": None, "steps": [], "deferred": None}
+    try:
+        p = subprocess.run([str(fleet_bin), "status", manifest], capture_output=True, text=True)
+    except OSError as e:
+        out["error"] = f"cannot run {fleet_bin}: {e.strerror}"
+        return out
+    if p.returncode != 0:
+        lines = (p.stderr or p.stdout).strip().splitlines()
+        out["error"] = lines[-1] if lines else f"fleet status exited {p.returncode}"
+        return out
+    lines = p.stdout.splitlines()
+    for line in lines[1:]:  # line 0 is the column header
+        if line.startswith("deferred relaunch:"):
+            out["deferred"] = line.split(":", 1)[1].strip()
+            continue
+        cells = re.split(r"\s{2,}", line.strip())
+        if len(cells) != 6:
+            out["error"] = f"unparsed fleet status line: {line!r}"
+            continue
+        step, state, blocked, held, pane, prs = cells
+        out["steps"].append({"step": step, "state": state, "blocked_by": "" if blocked == "-" else blocked,
+                             "held": "" if held == "-" else held, "pane": "" if pane == "-" else pane,
+                             "prs": "" if prs == "-" else prs})
+    return out
+
+
+# ---------------------------------------------------------------- tmux
+
+def tmux_argv(*args: str) -> list[str]:
+    """The one place a tmux command line is built. AGENT_CENTER_TMUX_SOCKET=<name> points everything at the
+    isolated server `tmux -L <name>` (tests); unset, it is the user's own server."""
+    sock = os.environ.get("AGENT_CENTER_TMUX_SOCKET")
+    return ["tmux", *(["-L", sock] if sock else []), *args]
+
+
+def tmux(*args: str) -> str:
+    p = subprocess.run(tmux_argv(*args), capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError(f"tmux {' '.join(args)}: {(p.stderr or p.stdout).strip() or 'exit ' + str(p.returncode)}")
+    return p.stdout
+
+
+PANE_FMT = ("#{pane_id}\t#{window_id}\t#{session_name}\t#{pane_index}\t#{pane_active}\t#{window_active}\t#{session_attached}"
+            "\t#{pane_dead}\t#{@agent_center_stage}\t#{@pane_next}")
+
+
+def list_panes() -> dict[str, dict]:
+    """Every pane of every session in ONE tmux call."""
+    panes = {}
+    for line in tmux("list-panes", "-a", "-F", PANE_FMT).splitlines():
+        f = (line.split("\t") + [""] * 10)[:10]
+        nxt = f[9][len("next: "):] if f[9].startswith("next: ") else f[9]
+        panes[f[0]] = {"window": f[1], "session": f[2], "index": f[3], "active": f[4] == "1",
+                       "window_active": f[5] == "1", "attached": int(f[6] or 0) > 0, "dead": f[7] == "1",
+                       "stage": f[8] == "1", "next": nxt}
+    return panes
+
+
+def command_session_exists() -> bool:
+    return subprocess.run(tmux_argv("has-session", "-t", f"={COMMAND_SESSION}"), capture_output=True).returncode == 0
+
+
+def is_tui_command(start: str) -> bool:
+    """`<path>/agent-center run`, however tmux quotes it (paths may contain spaces)."""
+    try:
+        argv = shlex.split(start)
+        if len(argv) == 1:  # tmux shows the whole command string in one pair of quotes
+            argv = shlex.split(argv[0])
+    except ValueError:
+        return False
+    return len(argv) >= 2 and argv[-1] == "run" and os.path.basename(argv[-2]) == "agent-center"
+
+
+def tui_panes() -> list[tuple[str, bool]]:
+    """(pane id, dead) of every pane in the command session whose start command is exactly `agent-center run`."""
+    out = []
+    for line in tmux("list-panes", "-s", "-t", f"={COMMAND_SESSION}", "-F", "#{pane_id}\t#{pane_dead}\t#{pane_start_command}").splitlines():
+        pid, dead, start = (line.split("\t") + ["", ""])[:3]
+        if is_tui_command(start):
+            out.append((pid, dead == "1"))
+    return out
+
+
+def guard_run(pane: str) -> None:
+    """The TUI runs only in the `command` session, and only one of it."""
+    if tmux("display-message", "-p", "-t", pane, "#{session_name}").strip() != COMMAND_SESSION:
+        die("run agent-center open (it starts the command session)")
+    for pid, dead in tui_panes():
+        if pid != pane and not dead:
+            die(f"another agent-center is already running in session {COMMAND_SESSION} (pane {pid})")
+
+
+# ---------------------------------------------------------------- power per agent
+
+def parse_ps(text: str) -> dict[int, tuple[int, float, int]]:
+    """`ps -axo pid=,ppid=,pcpu=,rss=` -> {pid: (ppid, cpu%, rss KB)}."""
+    table = {}
+    for line in text.splitlines():
+        f = line.split()
+        if len(f) == 4:
+            table[int(f[0])] = (int(f[1]), float(f[2]), int(f[3]))
+    return table
+
+
+def ps_table() -> dict[int, tuple[int, float, int]]:
+    p = subprocess.run(["ps", "-axo", "pid=,ppid=,pcpu=,rss="], capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError(f"ps failed: {p.stderr.strip() or 'exit ' + str(p.returncode)}")
+    return parse_ps(p.stdout)
+
+
+def tree_sum(table: dict, root: int) -> tuple[float, int]:
+    """(cpu %, rss KB) summed over `root` and all its descendants."""
+    kids: dict[int, list[int]] = {}
+    for pid, (ppid, _, _) in table.items():
+        kids.setdefault(ppid, []).append(pid)
+    cpu, rss, seen, todo = 0.0, 0, set(), [root]
+    while todo:
+        pid = todo.pop()
+        if pid in seen or pid not in table:
+            continue
+        seen.add(pid)
+        cpu, rss = cpu + table[pid][1], rss + table[pid][2]
+        todo += kids.get(pid, [])
+    return cpu, rss
+
+
+def fmt_mem(mb: int) -> str:
+    return f"{mb / 1024:.1f}G" if mb >= 1024 else f"{mb}M"
+
+
+# ---------------------------------------------------------------- stage and loan
+
+STAGE_IDLE = "select an agent; → to type into it"
+
+
+def stage_text_path() -> Path:
+    return state_dir() / "stage.txt"
+
+
+def write_stage_text(text: str) -> None:
+    p = stage_text_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    tmp.write_text(text)
+    os.replace(tmp, p)
+
+
+def tui_pane_id() -> str:
+    live = [p for p, dead in tui_panes() if not dead]
+    if not live:
+        raise RuntimeError(f"no live TUI pane in session {COMMAND_SESSION}")
+    return live[0]
+
+
+_LOCK = {"depth": 0}
+
+
+@contextlib.contextmanager
+def state_lock(sdir: Path):
+    """One flock (`loan.lock`) around lend, give_back and the whole of ensure. Re-entrant within a process; closing the
+    descriptor (also on a crash) releases it."""
+    if _LOCK["depth"]:
+        _LOCK["depth"] += 1
+        try:
+            yield
+        finally:
+            _LOCK["depth"] -= 1
+        return
+    sdir.mkdir(parents=True, exist_ok=True)
+    fd = os.open(sdir / "loan.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    _LOCK["depth"] = 1
+    try:
+        yield
+    finally:
+        _LOCK["depth"] = 0
+        os.close(fd)
+
+
+def server_id() -> str:
+    """Identity of the tmux server: pane ids are only unique within one server's lifetime."""
+    return tmux("display-message", "-p", "#{pid}:#{start_time}").strip()
+
+
+def command_viewed(focus_events: bool) -> bool:
+    """Is some client on session `command` (and, when tmux reports focus, focused)?"""
+    for line in tmux("list-clients", "-F", "#{client_session}\t#{client_flags}").splitlines():
+        sess, _, flags = line.partition("\t")
+        if sess == COMMAND_SESSION and (not focus_events or "focused" in flags.split(",")):
+            return True
+    return False
+
+
+def relayout_command_window(list_width: str, target: str | None = None) -> None:
+    """TUI pane first (the main pane): at the left (window 160+ columns wide) or at the top, `list_width` of the window.
+    `target` is any pane or window of that window; default the live TUI pane. tmux does NOT keep the ratio when the
+    window is resized (it shares the change out evenly between the panes), so this runs after every resize, lend and
+    give_back, not just when the window is made."""
+    win, w = tmux("display-message", "-p", "-t", target or tui_pane_id(), "#{window_id}\t#{window_width}").strip().split("\t")
+    if int(w) >= 160:
+        tmux("set-option", "-w", "-t", win, "main-pane-width", list_width)
+        tmux("select-layout", "-t", win, "main-vertical")
+    else:
+        tmux("set-option", "-w", "-t", win, "main-pane-height", list_width)
+        tmux("select-layout", "-t", win, "main-horizontal")
+
+
+def make_stage(list_width: str = "35%") -> str | None:
+    """A stage pane beside the TUI pane (alive or dead: ensure respawns a dead one afterwards). None if there is no TUI
+    pane at all yet: ensure_stage runs again once ensure has made one."""
+    panes = tui_panes()
+    if not panes:
+        return None
+    tui = panes[0][0]
+    wide = int(tmux("display-message", "-p", "-t", tui, "#{window_width}").strip()) >= 160
+    cmd = f"{shlex.quote(os.path.realpath(__file__))} stage"
+    size = f"{100 - int(list_width.rstrip('%'))}%"  # the agent pane gets the rest
+    pane = tmux("split-window", "-d", "-P", "-F", "#{pane_id}", "-h" if wide else "-v", "-l", size, "-t", tui, cmd).strip()
+    tmux("set-option", "-p", "-t", pane, "@agent_center_stage", "1")
+    return pane
+
+
+def relayout_home(window: str, table: dict) -> None:
+    """After a pane left a window: tiled, or the count-based layout if the window is in the focus layout."""
+    try:
+        relayout_window(window, table)
+        if tmux("show-options", "-w", "-v", "-t", window, "@agent_center_layout").strip() == "focus":
+            return
+    except RuntimeError:
+        pass
+    tmux("select-layout", "-t", window, "tiled")
+
+
+class Loan:
+    """One agent pane at a time on loan to the command window: swap-pane -d puts it where the stage pane is and the
+    stage pane in the agent's home slot. loan.json records the intent BEFORE the swap (status "lending", then "lent")
+    together with the tmux server identity; give_back checks where the panes really are, so a swap is never repeated
+    and a half-done lend is repaired whichever way it stopped."""
+
+    def __init__(self, sdir: Path, cfg: dict | None = None):
+        self.sdir = sdir
+        self.path = sdir / "loan.json"
+        self.layouts = cfg["layouts"] if cfg else parse_layouts({}, "defaults")
+        self.list_width = cfg["list_width"] if cfg else "35%"
+
+    def read(self) -> dict | None:
+        try:
+            return json.loads(self.path.read_text())
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as e:
+            raise RuntimeError(f"cannot read {self.path}: {e}")
+
+    def lend(self, agent: str) -> None:
+        with state_lock(self.sdir):
+            cur = self.read()
+            if cur and cur["agent"] == agent and cur.get("status") == "lent":
+                return
+            if cur:
+                self.give_back()
+            panes = list_panes()
+            if agent not in panes:  # it died between the caller's listing and now: nothing has moved
+                raise RuntimeError(f"pane {agent} vanished; nothing lent")
+            stages = [p for p, i in panes.items() if i["stage"] and i["session"] == COMMAND_SESSION and not i["dead"]]
+            if not stages:
+                raise RuntimeError("no stage pane in the command session (run agent-center ensure)")
+            rec = {"agent": agent, "stage": stages[0], "home_window": panes[agent]["window"], "server": server_id(), "status": "lending"}
+            write_json_atomic(self.path, rec)  # intent first: if this fails nothing has moved
+            tmux("swap-pane", "-d", "-s", agent, "-t", stages[0])
+            if os.environ.get("AGENT_CENTER_TEST_DIE_AFTER_SWAP"):  # e2e hook: a crash between the swap and the record
+                os._exit(9)
+            write_json_atomic(self.path, {**rec, "status": "lent"})
+            relayout_command_window(self.list_width, stages[0])  # the record is true by now: a failure here only costs the ratio
+
+    def give_back(self) -> str | None:
+        """Return the loaned pane. Returns a warning line when the record had to be dropped, else None."""
+        with state_lock(self.sdir):
+            cur = self.read()
+            if cur is None:
+                return None
+            if "server" in cur and cur["server"] != server_id():  # no key: an old-format record, same server by assumption
+                self.path.unlink(missing_ok=True)
+                return "loan.json was written by another tmux server (pane ids mean nothing here): dropped it without swapping"
+            panes = list_panes()
+            agent, stage, home = cur["agent"], cur["stage"], cur["home_window"]
+            a, st = panes.get(agent), panes.get(stage)
+            a_alive, a_in_cmd = bool(a and not a["dead"]), bool(a and not a["dead"] and a["session"] == COMMAND_SESSION)
+            s_home = bool(st and st["stage"] and not st["dead"] and st["session"] != COMMAND_SESSION)
+            home_alive = any(i["window"] == home for pid, i in panes.items() if pid not in (agent, stage))
+            if a_in_cmd and s_home:
+                tmux("swap-pane", "-d", "-s", agent, "-t", stage)  # the only place a swap-back happens
+                self.path.unlink(missing_ok=True)
+                try:  # the window may have gained or lost panes during the loan: give it its count layout again
+                    relayout_window(home, self.layouts)
+                    relayout_command_window(self.list_width, stage)  # the stage pane is back in the command window
+                except RuntimeError as e:
+                    return f"swapped back, but relayout failed: {e}"
+                return None
+            if a_alive and not a_in_cmd:  # already home (or never left): just repair the record
+                self.path.unlink(missing_ok=True)
+                return None
+            if a and not a_alive:
+                tmux("kill-pane", "-t", agent)
+            if a_in_cmd:
+                if st and st["session"] == COMMAND_SESSION and not st["dead"]:  # a stage is already in command: leave it
+                    self.path.unlink(missing_ok=True)
+                    return None
+                if st:
+                    tmux("kill-pane", "-t", stage)
+                tmux("join-pane", "-d", "-s", agent, "-t", home) if home_alive else tmux("break-pane", "-d", "-s", agent)
+            elif s_home:  # the agent died: the stage in its home slot is ours to remove
+                tmux("kill-pane", "-t", stage)
+            self.path.unlink(missing_ok=True)  # resolved: before anything that might fail or need the TUI
+            if not [p for p, i in panes.items() if i["stage"] and not i["dead"] and p != stage and p != agent] or a_in_cmd:
+                new = make_stage(self.list_width)
+                if new:
+                    relayout_command_window(self.list_width, new)
+            if home_alive:
+                relayout_home(home, self.layouts)
+            return None
+
+    def reap(self, panes: dict) -> None:
+        """Called every tick: if the loaned agent died, clean up now."""
+        cur = self.read()
+        if cur and (cur["agent"] not in panes or panes[cur["agent"]]["dead"]):
+            self.give_back()
+
+
+def ensure_stage(list_width: str = "35%") -> None:
+    if not any(i["stage"] for i in list_panes().values()):
+        make_stage(list_width)
+        relayout_command_window(list_width)
+
+
+def ensure_command_session() -> str:
+    """Create `command` with a live TUI, or respawn a dead TUI pane; never touches a client. Returns the TUI pane id."""
+    run = f"{shlex.quote(os.path.realpath(__file__))} run"
+    pane = None
+    if not command_session_exists():
+        try:
+            pane = tmux("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", COMMAND_SESSION, "-n", "command", run).strip()
+        except RuntimeError as e:
+            if "duplicate session" not in str(e):  # someone else created it between our check and now: carry on with theirs
+                raise
+    if pane is None:
+        panes = tui_panes()
+        live = [p for p, dead in panes if not dead]
+        if live:
+            pane = live[0]
+        elif panes:
+            pane = panes[0][0]
+            tmux("respawn-pane", "-k", "-t", pane, run)
+        else:
+            pane = tmux("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", f"={COMMAND_SESSION}:", "-n", "command", run).strip()
+    tmux("set-option", "-t", f"={COMMAND_SESSION}:", "detach-on-destroy", "off")  # closing it must switch the client, not detach it
+    tmux("set-option", "-p", "-t", pane, "remain-on-exit", "on")  # a crashed TUI keeps its traceback on screen until respawned
+    tmux("set-option", "-p", "-t", pane, "@agent_center_tui", "1")
+    return pane
+
+
+# ---------------------------------------------------------------- collect
+
+class Center:
+    def __init__(self, cfg: dict, ss=None, sdir: Path | None = None):
+        self.cfg = cfg
+        self.ss = ss or load_session_state()
+        self.sdir = sdir or state_dir()
+        self.badges: dict[str, tuple] = {}   # session -> (mtime key, badge, pending ask)
+        self.procdirs: dict[tuple, str] = {}  # (pid, procStart) -> CLAUDE_CONFIG_DIR as the process has it
+        self.fleet_cache: tuple[float, list] = (0.0, [])
+        self.focus_events: bool | None = None
+        self.panes: dict = {}
+        self.loan = Loan(self.sdir, cfg)
+        self.sub_seen: dict[str, tuple] = {}  # session -> (subagents dir mtime, transcript mtime, newest subagent file mtime)
+        self.labels = {a["config"]: a["label"] for a in cfg["accounts"]}
+        self.default_dir = os.path.abspath(Path.home() / ".claude")
+        scanned, self.real_cfgs = set(), []  # scan each real sessions/ folder once (qt and personal symlink it to ~/.claude)
+        for a in cfg["accounts"]:
+            key = os.path.realpath(Path(a["real"]) / "sessions")
+            if key not in scanned:
+                scanned.add(key)
+                self.real_cfgs.append(Path(a["real"]))
+
+    # --- stubbed in tests
+    def list_panes(self) -> dict:
+        return list_panes()
+
+    def focus_on(self) -> bool:
+        if self.focus_events is None:
+            self.focus_events = tmux("show", "-gv", "focus-events").strip() == "on"  # rarely changes: read once, again on `r`
+        return self.focus_events
+
+    def focused_windows(self) -> set[str]:
+        """Windows a focused tmux client is showing. Empty when focus-events is off: tmux cannot tell then, so
+        nothing is auto-marked seen (jumping still marks)."""
+        if not self.focus_on():
+            return set()
+        out = tmux("list-clients", "-F", "#{client_flags}\t#{window_id}")
+        return {line.split("\t")[1] for line in out.splitlines() if "focused" in line.split("\t")[0].split(",")}
+
+    def ps_table(self) -> dict:
+        return ps_table()
+
+    def proc_config_dir(self, pid: int) -> str:
+        p = subprocess.run(["ps", "-E", "-o", "command=", "-p", str(pid)], capture_output=True, text=True)
+        if p.returncode != 0 or not p.stdout.strip():
+            raise RuntimeError(f"ps -E failed for pid {pid}: {p.stderr.strip() or 'no output'}")
+        m = re.search(r"(?:^|\s)CLAUDE_CONFIG_DIR=(\S+)", p.stdout)
+        return os.path.abspath(os.path.expanduser(m.group(1))) if m else self.default_dir
+
+    def label_of(self, pid: int, proc_start) -> tuple[str, str]:
+        key = (pid, proc_start)
+        if key not in self.procdirs:
+            self.procdirs[key] = self.proc_config_dir(pid)
+        d = self.procdirs[key]
+        return self.labels.get(d, "?" + (os.path.basename(d) or d)), d
+
+    def scan_files(self) -> tuple[dict, list[str]]:
+        entries, errors = {}, []
+        for cfg in self.real_cfgs:
+            for f in sorted((cfg / "sessions").glob("*.json")):
+                try:
+                    e = json.loads(f.read_text())
+                except (OSError, ValueError) as ex:
+                    errors.append(f"unreadable session file {f}: {ex}")
+                    continue
+                if not isinstance(e, dict) or "sessionId" not in e or "pid" not in e:
+                    errors.append(f"session file {f} has no sessionId/pid")
+                    continue
+                try:
+                    pid = int(e["pid"])
+                    int(e.get("statusUpdatedAt") or e.get("updatedAt") or 0)
+                except (TypeError, ValueError) as ex:
+                    errors.append(f"session file {f} has a non-numeric pid/statusUpdatedAt: {ex}")
+                    continue
+                entries[(cfg, pid)] = (e, f)
+        return entries, errors
+
+    def badge_for(self, live: dict, f: Path) -> tuple[str, dict]:
+        sid, tr = live["session"], live["transcript"]
+        if tr is None:  # no transcript found: only the session file's own status is evidence, and the badge says so
+            wf = live["waitingFor"] or "input needed"
+            return {"waiting": (f"👤 {wf}", {"no_transcript": wf}),
+                    "busy": ("⚙ working (no transcript)", {})}.get(live["status"], ("new session", {}))
+        pend = Path(live["cfg"]) / "pending" / f"{sid}.jsonl"
+        subs = Path(tr).parent / Path(tr).stem / "subagents"  # nested() follows these; they never touch the parent's mtime
+        mt = tuple(p.stat().st_mtime_ns if p.exists() else 0 for p in (f, tr, pend, subs))
+        old = self.sub_seen.get(sid)
+        if old and old[:2] == (mt[3], mt[1]):  # walk the subagent tree only when it or the transcript changed
+            sub_mtime = old[2]
+        else:
+            sub_mtime = max((p.stat().st_mtime_ns for p in subs.rglob("*.jsonl")), default=0)
+            self.sub_seen[sid] = (mt[3], mt[1], sub_mtime)
+        key = (*mt, sub_mtime)
+        hit = self.badges.get(sid)
+        if hit and hit[0] == key and not hit[1].startswith(("⏳", "👤")):
+            return hit[1], hit[2]
+        badge = self.ss.state_of(str(tr))[0]
+        ask = self.ss.pending_ask(tr) if badge.startswith("👤") else {}
+        self.badges[sid] = (key, badge, ask)
+        return badge, ask
+
+    def fleets(self) -> list[dict]:
+        if time.time() - self.fleet_cache[0] >= FLEET_EVERY:
+            self.fleet_cache = (time.time(), [fleet_rows(m) for m in self.cfg["fleets"]])
+        return self.fleet_cache[1]
+
+    def load_seen(self) -> dict:
+        p = self.sdir / "seen.json"
+        if not p.exists():
+            return {}
+        try:
+            seen = json.loads(p.read_text())
+        except (OSError, ValueError) as e:
+            raise RuntimeError(f"cannot read {p}: {e}")
+        if not isinstance(seen, dict):
+            raise RuntimeError(f"{p} is not a JSON object")
+        return seen
+
+    def mark_seen(self, row_id: str, updated_ms: int) -> None:
+        seen = self.load_seen()
+        seen[row_id] = max(updated_ms, seen.get(row_id, 0))
+        write_json_atomic(self.sdir / "seen.json", seen)
+
+    def tick(self, persist: bool = False) -> dict:
+        entries, errors = self.scan_files()
+        tmux_down = False
+        try:
+            panes = self.list_panes()
+            focused = self.focused_windows()
+        except RuntimeError as e:
+            panes, focused, tmux_down = {}, set(), True
+            errors.append(f"tmux is down or unreachable: {e}")
+        self.panes = panes
+        try:
+            table = self.ps_table()
+        except RuntimeError as e:
+            table = {}
+            errors.append(str(e))
+        seen = self.load_seen()
+        dirty = False
+        by_id: dict[str, dict] = {}
+        for live in self.ss.live_sessions(self.real_cfgs):
+            hit = entries.get((Path(live["cfg"]), live["pid"]))
+            if hit is None:
+                continue  # the file vanished between the two reads, or it was reported above
+            e, f = hit
+            try:
+                label, pdir = self.label_of(live["pid"], e.get("procStart"))
+                badge, pend = self.badge_for(live, f)
+                sid = live["session"]
+                up = int(e.get("statusUpdatedAt") or e.get("updatedAt") or 0)
+                pane_id = (e.get("tmux") or "").rpartition(".")[2]
+                pane = panes.get(pane_id)
+                if pane and pane["active"] and pane["window_active"] and pane["window"] in focused and seen.get(sid, 0) < up:
+                    seen[sid], dirty = up, True
+                row = {"id": sid, "account": label, "name": e.get("name") or os.path.basename(live["cwd"]) or sid[:8],
+                       "cwd": live["cwd"], "badge": badge,
+                       "lane": lane_of(badge, up, seen.get(sid, 0)), "ask": badge, "since": up // 1000,
+                       "pane": pane_id if pane else "", "window": pane["window"] if pane else "",
+                       "tmux_session": pane["session"] if pane else (e.get("tmux") or "").partition(":")[0],
+                       "kind": kind_of(e, pane is not None, tmux_down), "next": pane["next"] if pane else "",
+                       "transcript": str(live["transcript"] or ""), "pid": live["pid"], "config": pdir}
+                cpu, rss_kb = tree_sum(table, live["pid"])
+                row["cpu"], row["rss_mb"] = round(cpu, 1), rss_kb // 1024
+                if row["lane"] == "waiting":
+                    if "no_transcript" in pend:
+                        row["ask"] = f"{pend['no_transcript']} (no transcript)"
+                    else:
+                        row["ask"] = ask_for(badge, pend, open_items(Path(live["cfg"]), live["session"]))
+            except Exception as ex:  # noqa: BLE001 - one bad session must not hide the others; it is reported by file
+                errors.append(f"session file {f} failed: {type(ex).__name__}: {ex}")
+                continue
+            if sid not in by_id or by_id[sid]["since"] < row["since"]:
+                by_id[sid] = row
+        if dirty and persist:
+            for k, v in self.load_seen().items():  # a concurrent `jump` may have marked something since the read above
+                seen[k] = max(v, seen.get(k, 0))
+            write_json_atomic(self.sdir / "seen.json", seen)
+        rows = sorted(by_id.values(), key=lambda r: (LANES.index(r["lane"]), r["since"], r["name"]))
+        ncpu = os.cpu_count() or 1
+        totals = {"cpu": round(sum(r["cpu"] for r in rows), 1), "rss_mb": sum(r["rss_mb"] for r in rows),
+                  "load1_per_cpu": round(os.getloadavg()[0] / ncpu, 2), "ncpu": ncpu}
+        result = {"written_at": int(time.time()), "rows": rows, "fleets": self.fleets(), "errors": errors, "totals": totals}
+        if persist:
+            write_json_atomic(self.sdir / "snapshot.json", result)
+        return result
+
+    # --- actions
+    def client(self) -> tuple[str, str]:
+        """(name, session) of the most recently active tmux client; the menu bar has no $TMUX to say which."""
+        out = [ln.split("\t") for ln in tmux("list-clients", "-F", "#{client_activity}\t#{client_name}\t#{client_session}").splitlines()]
+        if not out:
+            raise RuntimeError("no tmux client attached")
+        best = max(out, key=lambda c: int(c[0] or 0))
+        return best[1], best[2]
+
+    def jump(self, row: dict) -> str:
+        """Do the jump; return a one-line message. Raises RuntimeError with the reason when it can't."""
+        if row["kind"] == "tmux":
+            self.loan.give_back()  # the agent pane may be sitting in the command window: bring it home before resolving it
+        if row["kind"] == "bg":
+            client, _ = self.client()
+            sessions = [ln.split(" ", 1) for ln in tmux("list-sessions", "-F", "#{session_activity} #{session_name}").splitlines()]
+            sessions = [(int(a or 0), n) for a, n in sessions if n != COMMAND_SESSION]
+            if not sessions:
+                raise RuntimeError(f"no tmux session besides {COMMAND_SESSION} to open the attach window in")
+            session = max(sessions)[1]
+            env = f"CLAUDE_CONFIG_DIR={shlex.quote(row['config'])} " if row["config"] != self.default_dir else ""
+            pane = tmux("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", f"{session}:", "-n", row["name"][:30],
+                        f"{env}claude attach {shlex.quote(row['id'])}").strip()
+            tmux("switch-client", "-c", client, "-t", pane)
+            return f"attaching {row['name']}"
+        if row["kind"] == "tmux down":
+            raise RuntimeError(f"{row['name']}: tmux is down or unreachable")
+        if row["kind"] == "pane gone":
+            raise RuntimeError(f"{row['name']}: its tmux pane is gone")
+        if row["kind"] == "desktop":
+            raise RuntimeError(f"{row['name']}: not in tmux (desktop/IDE session)")
+        pane = row["pane"]
+        client, _ = self.client()
+        try:  # the row may be a tick old: the pane could have moved windows, or died
+            win, session = tmux("display-message", "-p", "-t", pane, "#{window_id}\t#{session_name}").strip().split("\t")
+        except RuntimeError:
+            raise RuntimeError(f"{row['name']}: pane {pane} is gone") from None
+        tmux("set-option", "-w", "-t", win, "@agent_center_focus", pane)
+        tmux("set-option", "-w", "-t", win, "@agent_center_layout", "focus")
+        relayout_window(win, self.cfg["layouts"])  # focus pane first, layout chosen by how many panes the window has
+        tmux("select-window", "-t", win)
+        tmux("select-pane", "-t", pane)
+        tmux("switch-client", "-c", client, "-t", pane)
+        self.mark_seen(row["id"], int(time.time() * 1000))
+        return f"jumped to {row['name']}"
+
+
+def find_row(rows: list[dict], ident: str) -> dict:
+    hits = [r for r in rows if r["id"] == ident] or [r for r in rows if r["id"].startswith(ident)]
+    if len(hits) != 1:
+        raise RuntimeError(f"{'no session' if not hits else 'several sessions'} matches {ident!r}")
+    return hits[0]
+
+
+# ---------------------------------------------------------------- subcommands
+
+def cmd_status_line() -> int:
+    try:
+        snap = json.loads((state_dir() / "snapshot.json").read_text())
+        fresh = time.time() - snap["written_at"] <= STALE_SNAPSHOT
+        text = count_line(snap["rows"]) if fresh else None
+    except (OSError, ValueError, KeyError, TypeError):
+        text = None  # missing, unreadable or malformed snapshot is "down", said out loud
+    print(text if text else "⚠ agent-center down")
+    return 0
+
+
+def cmd_version(cfg: dict) -> int:
+    versions = set()
+    for a in {a["real"] for a in cfg["accounts"]}:
+        for f in (Path(a) / "sessions").glob("*.json"):
+            try:
+                v = json.loads(f.read_text()).get("version")
+            except (OSError, ValueError, AttributeError):
+                continue
+            if v:
+                versions.add(v)
+    if not versions:
+        die("no session file carries a version")
+    print("Claude Code " + ", ".join(sorted(versions)))
+    return 0
+
+
+def cmd_ensure(cfg: dict | None = None) -> int:
+    """Make sure `command` has a live TUI and a stage pane. Never switches a client. All under the loan lock, so two
+    ensures (C-b 0 pressed twice) cannot interleave."""
+    with state_lock(state_dir()):
+        live = command_session_exists() and any(not dead for _, dead in tui_panes())
+        if not live:  # a live TUI owns its loan; only a dead or missing one leaves a stale loan to return
+            warn = Loan(state_dir(), cfg).give_back()
+            if warn:
+                print(f"agent-center: {warn}", file=sys.stderr)
+        ensure_command_session()
+        ensure_stage(cfg["list_width"] if cfg else "35%")
+    return 0
+
+
+def cmd_open(cfg: dict | None = None) -> int:
+    existed = command_session_exists()
+    cmd_ensure(cfg)
+    if os.environ.get("TMUX"):
+        tmux("switch-client", "-t", f"={COMMAND_SESSION}")
+    else:
+        print(f"{'tmux session command already exists' if existed else 'started tmux session command'}; attach with: tmux attach -t ={COMMAND_SESSION}")
+    return 0
+
+
+def cmd_back(client: str) -> int:
+    """Send `client` to its previous session; if that fails or is `command`, to the most recently active other session."""
+    try:
+        tmux("switch-client", "-l", "-c", client)
+        now = [ln.split("\t")[1] for ln in tmux("list-clients", "-F", "#{client_name}\t#{client_session}").splitlines()
+               if ln.split("\t")[0] == client]
+        if now and now[0] != COMMAND_SESSION:
+            return 0
+    except RuntimeError:
+        pass
+    sessions = [ln.split(" ", 1) for ln in tmux("list-sessions", "-F", "#{session_activity} #{session_name}").splitlines()]
+    others = [(int(a or 0), n) for a, n in sessions if n != COMMAND_SESSION]
+    if not others:
+        die(f"no tmux session besides {COMMAND_SESSION} to go back to")
+    tmux("switch-client", "-c", client, "-t", f"={max(others)[1]}")
+    return 0
+
+
+def load_relayout_config() -> dict:
+    """Just `layouts` and `list_width` of the config (no account-folder checks): `relayout` runs from tmux hooks and must stay cheap."""
+    path = Path(os.environ.get("AGENT_CENTER_CONFIG") or DEFAULT_CONFIG)
+    try:
+        raw = json.loads(path.read_text())
+    except OSError as e:
+        die(f"cannot read config {path}: {e.strerror} (copy {HERE / 'config.example.json'} there and edit it)")
+    except ValueError as e:
+        die(f"invalid JSON in config {path}: {e}")
+    return {"layouts": parse_layouts(raw.get("layouts", {}), str(path)),
+            "list_width": parse_list_width(raw.get("list_width", "35%"), str(path))}
+
+
+def cmd_relayout(window: str) -> int:
+    """`agent-center relayout <window_id>`, run by tmux hooks and fleet when panes come or go. A window in the focus
+    layout gets the count-based layout again; the command window gets `list_width` again (hook it to client-resized,
+    client-session-changed and window-resized); every other window is left alone. Exit 0 when there is nothing to do."""
+    if window not in tmux("list-windows", "-a", "-F", "#{window_id}").split():
+        return 0  # deliberate skip: the window closed along with its last pane (display -p exits 0 even then)
+    cfg = load_relayout_config()
+    panes = list_panes()
+    if any(panes[p]["window"] == window for p, dead in tui_panes() if not dead and p in panes):
+        relayout_command_window(cfg["list_width"], window)
+        return 0
+    relayout_window(window, cfg["layouts"])
+    return 0
+
+
+def cmd_stage() -> int:
+    """The pane that stands in for the loaned agent: shows the text in stage.txt, redrawn when it changes."""
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    shown = None
+    while True:
+        try:
+            text = stage_text_path().read_text()
+        except FileNotFoundError:
+            text = STAGE_IDLE
+        if text != shown:
+            print("\033[2J\033[H" + text, flush=True)
+            shown = text
+        time.sleep(0.5)
+
+
+# ---------------------------------------------------------------- TUI
+
+PALETTE = {  # Catppuccin mocha
+    "text": "bac2de", "blue": "89b4fa", "red": "f38ba8", "yellow": "f9e2af", "green": "a6e3a1",
+    "peach": "fab387", "dim": "6c7086", "surface": "313244",
+}
+BASIC = {"text": 7, "blue": 4, "red": 1, "yellow": 3, "green": 2, "peach": 6, "dim": 7, "surface": 4}
+
+
+def width_of(s: str) -> int:
+    return sum(0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in s)
+
+
+def cut(s: str, w: int) -> str:
+    """Truncate to w terminal cells, ending in … when something was dropped."""
+    s = s.replace("\n", " ")
+    if width_of(s) <= w:
+        return s
+    out, used = "", 0
+    for c in s:
+        cw = width_of(c)
+        if used + cw > w - 1:
+            break
+        out, used = out + c, used + cw
+    return out + "…" if w > 0 else ""
+
+
+def pad(s: str, w: int) -> str:
+    s = cut(s, w)
+    return s + " " * (w - width_of(s))
+
+
+def age(since: int, now: float) -> str:
+    d = max(0, int(now) - since)
+    return f"{d // 86400}d" if d >= 86400 else f"{d // 3600}h" if d >= 3600 else f"{d // 60}m" if d >= 60 else f"{d}s"
+
+
+IDLE_HEADER = {"id": "__idle__", "lane": "idle", "header": True, "name": "idle sessions", "pane": ""}
+
+
+class View:
+    """Everything the TUI draws, kept apart from curses so the layout logic is plain data."""
+
+    def __init__(self):
+        self.snap = {"rows": [], "fleets": [], "errors": []}
+        self._sel: str | None = None  # what is highlighted now
+        self.want_id: str | None = None  # what the user last chose: a row that vanishes for a tick or two gets it back
+        self.sel_lane = "waiting"
+        self.confirming = False
+        self.sel_idx = 0
+        self.msg, self.msg_at = "", 0.0
+        self.top = 0
+        self.idle_open = False
+
+    @property
+    def selectable(self) -> list[dict]:
+        """Rows in lane order; the Idle lane contributes its header (to expand it) and, once expanded, its rows."""
+        rows = self.snap["rows"]
+        out = [r for r in rows if r["lane"] != "idle"]
+        idle = [r for r in rows if r["lane"] == "idle"]
+        if idle:
+            out.append(IDLE_HEADER)
+            if self.idle_open:
+                out += idle
+        return out
+
+    @property
+    def sel_id(self) -> str | None:
+        return self._sel
+
+    @sel_id.setter
+    def sel_id(self, v: str | None) -> None:
+        self._sel = self.want_id = v
+        self.sel_lane = next((r["lane"] for r in self.selectable if r["id"] == v), self.sel_lane)
+
+    def toggle_idle(self) -> None:
+        """Expand or collapse Idle; the selection stays on the header when it collapses."""
+        self.idle_open = not self.idle_open
+        self.sel_id = IDLE_HEADER["id"]
+        self.set_snapshot(self.snap)
+
+    def set_snapshot(self, snap: dict) -> None:
+        """Keep the selection on the same session id however rows reorder or change lane. If that id is not
+        selectable now (gone, or moved into the collapsed Idle lane), highlight the nearest row of the lane it was in,
+        else the first row; the choice itself is remembered, so it comes back with the row."""
+        self.snap = snap
+        sel = self.selectable
+        ids = [r["id"] for r in sel]
+        if self.want_id in ids:
+            self.sel_idx = ids.index(self.want_id)
+        elif sel:
+            same = [i for i, r in enumerate(sel) if r["lane"] == self.sel_lane] or [0]
+            self.sel_idx = min(same, key=lambda i: abs(i - self.sel_idx))
+        self.sel_idx = min(self.sel_idx, max(0, len(sel) - 1))
+        self._sel = sel[self.sel_idx]["id"] if sel else None
+        if sel:
+            self.sel_lane = sel[self.sel_idx]["lane"]
+
+    def quit_key(self, ch: int) -> bool:
+        """`q` asks in the footer; only `y` then quits, any other key cancels."""
+        if self.confirming:
+            self.confirming, self.msg = False, ""
+            return ch == ord("y")
+        if ch == ord("q"):
+            self.confirming, self.msg, self.msg_at = True, "quit? y/n", time.time()
+        return False
+
+    def move(self, d: int) -> None:
+        sel = self.selectable
+        if sel:
+            self.sel_idx = max(0, min(len(sel) - 1, self.sel_idx + d))
+            self.sel_id = sel[self.sel_idx]["id"]
+
+    def next_lane(self) -> None:
+        sel = self.selectable
+        if not sel:
+            return
+        lanes = [r["lane"] for r in sel]
+        cur = lanes[self.sel_idx]
+        order = [l for l in LANES if l in lanes]
+        nxt = order[(order.index(cur) + 1) % len(order)]
+        self.sel_idx = lanes.index(nxt)
+        self.sel_id = sel[self.sel_idx]["id"]
+
+    def selected(self) -> dict | None:
+        sel = self.selectable
+        return sel[self.sel_idx] if sel else None
+
+    def lines(self, width: int, now: float) -> list[tuple[str, str, str | None]]:
+        """(text, color, selected-row id) for the scrolling body."""
+        rows = self.snap["rows"]
+        out = []
+        for lane in LANES:
+            lr = [r for r in rows if r["lane"] == lane]
+            if not lr:
+                continue
+            color = {"waiting": "yellow", "ready": "green", "working": "peach", "idle": "dim"}[lane]
+            if lane == "idle":  # a selectable header: Enter expands or collapses it
+                mark = "▸" if self.sel_id == IDLE_HEADER["id"] else " "
+                out.append((f"{mark}{LANE_TITLES[lane]} ({len(lr)})" + ("  ▾" if self.idle_open else "  ⏎ expand"), color, IDLE_HEADER["id"]))
+                if not self.idle_open:
+                    continue
+            else:
+                out.append((f"{LANE_TITLES[lane]} ({len(lr)})", color, None))
+            for r in lr:
+                mark = "▸" if r["id"] == self.sel_id else " "
+                if lane == "waiting":
+                    tail = r["ask"]
+                else:
+                    tail = r["badge"] + (f"  ↳ {r['next']}" if r["next"] else "")
+                if r["kind"] in ("desktop", "pane gone", "tmux down"):
+                    tail += f"  [{'not in tmux' if r['kind'] == 'desktop' else r['kind']}]"
+                elif r["kind"] == "bg":
+                    tail += "  [bg]"
+                a = age(r["since"], now)
+                fixed = 2 + 10 + 26 + 12 + 7
+                res = f"{r['cpu']:>3.0f}% {fmt_mem(r['rss_mb']):>5}" if "cpu" in r else ""
+                text = f"{mark} {pad(r['account'], 9)} {pad(r['name'], 25)} {pad(tail, max(10, width - fixed - 1))}{res:>11} {a:>5}"
+                out.append((text, "red" if r["account"].startswith("?") else "text", r["id"]))
+        for fl in self.snap["fleets"]:
+            running = sum(1 for s in fl["steps"] if s["state"] == "running")
+            out.append((f"FLEET · {fl['name']}   {running}/{len(fl['steps'])} running", "blue", None))
+            if fl["error"]:
+                out.append((f"  {fl['error']}", "red", None))
+            for s in fl["steps"]:
+                why = s["held"] or (f"blocked by {s['blocked_by']}" if s["blocked_by"] else "")
+                out.append((f"  {s['step']:<16} {s['state']:<9} {why}", "text", None))
+        return out
+
+
+def layout(h: int) -> tuple[int, int]:
+    """(body_top, body_h). Row 0 is the title, row 1 the error line, row h-1 the footer."""
+    return 2, max(0, h - 3)
+
+
+LOAN_DEBOUNCE = 0.4
+
+
+def stage_info(row: dict) -> str:
+    why = {"desktop": "not in tmux (desktop/IDE session)", "pane gone": "its tmux pane is gone", "tmux down": "tmux is unreachable",
+           "bg": "background session: Enter attaches it"}.get(row["kind"], "its pane cannot be loaned")
+    return f"{row['name']}: {why}\n{row['badge']}\n{row['cwd']}"
+
+
+def tui(stdscr, cfg: dict) -> None:
+    import curses
+    curses.curs_set(0)
+    curses.use_default_colors()
+    pairs = {}
+    names = list(PALETTE)
+    fancy = curses.can_change_color() and curses.COLORS >= 32
+    for i, name in enumerate(names):
+        fg = BASIC[name]
+        if fancy:
+            fg = 20 + i
+            r, g, b = (int(PALETTE[name][k:k + 2], 16) * 1000 // 255 for k in (0, 2, 4))
+            curses.init_color(fg, r, g, b)
+        curses.init_pair(i + 1, fg if name != "surface" else (20 + i if fancy else 7), -1)
+        pairs[name] = curses.color_pair(i + 1)
+    if fancy:
+        curses.init_pair(20, 20, 20 + names.index("surface"))
+        sel_attr = curses.color_pair(20)
+    else:
+        sel_attr = curses.A_REVERSE
+    center, view = Center(cfg), View()
+    try:
+        warn = center.loan.give_back()  # a stale loan from a crashed TUI
+        if warn:
+            view.msg, view.msg_at = warn, time.time()
+    except (RuntimeError, OSError) as e:
+        view.msg, view.msg_at = f"loan: {e}", time.time()
+    stdscr.timeout(200)
+    last = 0.0
+    errors: list[str] = []
+    prev_sel, synced, changed_at, loan_dirty = None, None, 0.0, True
+    footer_help = " ↑↓ move  ⏎ jump  → type into the loaned pane  tab next lane  r refresh  q quit"
+
+    def sync_loan():
+        """Settle the loan: lend the selected live tmux pane, but only while a client is looking at `command`; otherwise
+        give it back (the agent's own window must hold its real pane whenever Lashaw is there)."""
+        nonlocal synced, loan_dirty
+        synced, loan_dirty = view.sel_id, False
+        row = view.selected()
+        try:
+            panes = center.list_panes()
+            center.panes = panes
+            on_loan = (center.loan.read() or {}).get("agent")
+            viewed = command_viewed(center.focus_on())
+            if viewed and row and not row.get("header") and row["kind"] == "tmux" and row["pane"] in panes \
+                    and not panes[row["pane"]]["dead"] and (panes[row["pane"]]["session"] != COMMAND_SESSION or on_loan == row["pane"]):
+                center.loan.lend(row["pane"])
+                write_stage_text(f"on loan to the command center: {row['name']}")
+            else:
+                warn = center.loan.give_back()
+                write_stage_text(STAGE_IDLE if not row or row.get("header") or row["kind"] == "tmux" else stage_info(row))
+                if warn:
+                    view.msg, view.msg_at = warn, time.time()
+        except (RuntimeError, OSError, KeyError) as e:
+            view.msg, view.msg_at = f"loan: {e!r}" if isinstance(e, KeyError) else f"loan: {e}", time.time()
+
+    def put(y, x, text, attr=0):
+        h, w = stdscr.getmaxyx()
+        if 0 <= y < h and x < w:
+            try:
+                stdscr.addstr(y, x, cut(text, w - x - (1 if y == h - 1 else 0)), attr)
+            except curses.error:
+                pass  # writing the last cell of the screen raises after drawing; harmless
+
+    def draw():
+        stdscr.erase()
+        h, w = stdscr.getmaxyx()
+        now = time.time()
+        rows = view.snap["rows"]
+        accts = len({r["account"] for r in rows})
+        put(0, 0, " COMMAND CENTER", pairs["blue"] | curses.A_BOLD)
+        t = view.snap.get("totals")
+        power = f" · cpu {t['cpu']:.0f}% · {fmt_mem(t['rss_mb'])} · load {t['load1_per_cpu']:.2f}/cpu" if t else ""
+        put(0, 16, f"  {len(rows)} sessions · {accts} accounts{power} · {datetime.now(MT).strftime('%H:%M %Z')}", pairs["dim"])
+        errs = [*errors, *view.snap.get("errors", [])]
+        if errs:
+            put(1, 0, " ⚠ " + errs[0] + (f" (+{len(errs) - 1} more)" if len(errs) > 1 else ""), pairs["red"] | curses.A_BOLD)
+        body_top, body_h = layout(h)
+        lines = view.lines(w, now)
+        sel_line = next((i for i, l in enumerate(lines) if l[2] == view.sel_id and view.sel_id), 0)
+        if sel_line < view.top:
+            view.top = sel_line
+        elif sel_line >= view.top + body_h:
+            view.top = sel_line - body_h + 1
+        view.top = max(0, min(view.top, max(0, len(lines) - body_h)))
+        for i, (text, color, rid) in enumerate(lines[view.top:view.top + body_h]):
+            attr = pairs[color]
+            if rid and rid == view.sel_id:
+                attr = sel_attr | curses.A_BOLD
+            if color in ("yellow", "green", "peach", "dim", "blue") and not rid:
+                attr |= curses.A_BOLD
+            put(body_top + i, 0, pad(text, w - 1) if rid == view.sel_id and rid else text, attr)
+        foot = view.msg if view.msg and (view.confirming or now - view.msg_at < 6) else footer_help
+        put(h - 1, 0, foot, pairs["text"] if foot is view.msg else pairs["dim"])
+        stdscr.refresh()
+
+    def refresh_all(reset_focus: bool = False):
+        nonlocal last, errors, loan_dirty
+        if reset_focus:
+            center.focus_events = None
+        try:
+            view.set_snapshot(center.tick(persist=True))
+            center.loan.reap(center.panes)
+            errors = []
+            loan_dirty = True
+        except Exception as e:  # noqa: BLE001 - shown in the header on every redraw; the loop must keep running
+            errors = [f"refresh failed: {type(e).__name__}: {e}"]
+        last = time.time()
+
+    refresh_all()
+    while True:
+        draw()
+        ch = stdscr.getch()
+        if ch != -1 and (view.confirming or ch == ord("q")):
+            if view.quit_key(ch):
+                return
+        elif ch in (curses.KEY_DOWN, ord("j")):
+            view.move(1)
+        elif ch in (curses.KEY_UP, ord("k")):
+            view.move(-1)
+        elif ch == 9:
+            view.next_lane()
+        elif ch in (curses.KEY_RIGHT, ord("l")):
+            sync_loan()
+            loan = center.loan.read()
+            if loan:
+                tmux("select-pane", "-t", loan["agent"])
+            else:
+                view.msg, view.msg_at = "nothing on loan: only a live tmux pane can be typed into", time.time()
+        elif ch == curses.KEY_RESIZE:
+            try:
+                relayout_command_window(cfg["list_width"])
+            except RuntimeError as e:
+                view.msg, view.msg_at = f"relayout: {e}", time.time()
+        elif ch == ord("r"):
+            refresh_all(reset_focus=True)
+        elif ch in (10, 13, curses.KEY_ENTER, ord(" ")) and view.selected() and view.selected().get("header"):
+            view.toggle_idle()
+        elif ch in (10, 13, curses.KEY_ENTER) and view.selected():
+            try:
+                view.msg = center.jump(view.selected())
+            except RuntimeError as e:
+                view.msg = str(e)
+            view.msg_at = time.time()
+            synced = view.sel_id  # the jumped pane stays where the jump put it; moving the selection loans again
+            write_stage_text(STAGE_IDLE)
+            refresh_all()
+        if view.sel_id != prev_sel:
+            prev_sel, changed_at = view.sel_id, time.time()
+        if (view.sel_id != synced or loan_dirty) and time.time() - changed_at >= LOAN_DEBOUNCE:
+            sync_loan()
+        if time.time() - last >= cfg["refresh_seconds"]:
+            refresh_all()
+
+
+def cmd_run(cfg: dict) -> int:
+    import curses
+    if not os.environ.get("TMUX"):
+        die("not inside tmux; start it with `agent-center open`")
+    pane = os.environ.get("TMUX_PANE")
+    if not pane:
+        die("TMUX_PANE is not set; run it from a tmux pane")
+    guard_run(pane)
+    tmux("set-option", "-t", f"={COMMAND_SESSION}:", "detach-on-destroy", "off")
+    tmux("set-option", "-p", "-t", pane, "remain-on-exit", "on")
+    tmux("set-option", "-p", "-t", pane, "@agent_center_tui", "1")
+    tmux("rename-window", "-t", pane, "command")
+    loan = Loan(state_dir(), cfg)
+    atexit.register(loan.give_back)  # also on quit, SIGTERM and SIGHUP (the handlers turn them into a normal exit)
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda *_: sys.exit(0))
+    curses.wrapper(tui, cfg)
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    cmd = argv[0] if argv else "run"
+    if cmd == "status-line":
+        return cmd_status_line()
+    if cmd in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    if cmd == "relayout" and len(argv) == 2:
+        try:
+            return cmd_relayout(argv[1])
+        except RuntimeError as e:
+            die(str(e))
+    cfg = load_config()
+    if cmd == "--version":
+        return cmd_version(cfg)
+    if cmd == "run":
+        return cmd_run(cfg)
+    if cmd == "open":
+        return cmd_open(cfg)
+    if cmd == "ensure":
+        return cmd_ensure(cfg)
+    if cmd == "stage":
+        return cmd_stage()
+    if cmd == "back" and len(argv) == 3 and argv[1] == "-c":
+        return cmd_back(argv[2])
+    try:
+        if cmd == "snapshot" and argv[1:] == ["--json"]:
+            print(json.dumps(Center(cfg).tick(), ensure_ascii=False, indent=1))
+            return 0
+        if cmd == "jump" and len(argv) == 2:
+            center = Center(cfg)
+            print(center.jump(find_row(center.tick()["rows"], argv[1])))
+            return 0
+    except RuntimeError as e:
+        die(str(e))
+    print("usage: agent-center [run|open|ensure|back -c <client>|relayout <window>|stage|status-line|--version|snapshot --json|jump <id>]", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

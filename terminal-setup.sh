@@ -57,6 +57,16 @@ if ! command -v pbcopy >/dev/null 2>&1; then
   echo "    NOTE: pbcopy not found — the clipboard modes (prefix y/S) need macOS."
 fi
 
+# 3c. agent-center: the tmux "command" session (prefix 0), linked so edits here are live. Its config
+# (account labels) lives in ~/.claude/local/agent-center.json, never in this repo; see agent-center/README.md.
+AC_LINK="$HOME/.local/bin/agent-center"
+if [ -e "$AC_LINK" ] && [ ! -L "$AC_LINK" ]; then
+  echo "ERROR: $AC_LINK is a regular file, not a symlink; refusing to overwrite it. Move it away and re-run." >&2
+  exit 1
+fi
+ln -sfn "$SCRIPT_DIR/agent-center/agent-center" "$AC_LINK"
+echo "==> $AC_LINK -> $SCRIPT_DIR/agent-center/agent-center"
+
 cat > "$HOME/tmux-cheatsheet.md" <<'CHEAT'
 # tmux cheat sheet
 

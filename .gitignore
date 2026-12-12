@@ -1,2 +1,4 @@
 .DS_Store
 *.bak-*
+agent-center/bar/agent-center-bar
+__pycache__/
