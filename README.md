@@ -50,12 +50,14 @@ git add -A && git commit -m "describe the change" && git push
 | `claude/` | The Claude Code harness for both accounts — see below |
 | `tmux-last-output` | Backs the `prefix y/Y/S/C-s` copy bindings in `tmux.conf` — grabs the last command's output (or whole scrollback) from a pane, any length → installed to `~/.local/bin/tmux-last-output` |
 | `tmux-last-output.zsh` | zsh `preexec`/`precmd` hooks that stamp each pane with where the last command's output starts/ends, so the script above knows what to grab → installed to `~/.zsh/tmux-last-output.zsh`, sourced from `~/.zshrc` |
+| `agent-center/` | Curses TUI for every live Claude session (the tmux `command` session, `prefix 0`) → symlinked to `~/.local/bin/agent-center`. Config is machine-only at `~/.claude/local/agent-center.json` (template: `agent-center/config.example.json`); see `agent-center/README.md` |
 | `tmux-cheatsheet.md` | Key bindings reference (also written to `~/tmux-cheatsheet.md` by the setup script) |
 
 ## What the setup script touches
 
 - `~/.tmux.conf` — backed up first, but only if the content actually changes
 - `~/.local/bin/tmux-last-output` and `~/.zsh/tmux-last-output.zsh` — installed, and a source line appended to `~/.zshrc` once
+- `~/.local/bin/agent-center` — symlink into this repo (refuses to replace a regular file)
 - `~/tmux-cheatsheet.md`
 - `~/.zshrc` — appends a tmux auto-attach block and a tmux-last-output source line, each once
 

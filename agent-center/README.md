@@ -1,0 +1,44 @@
+# agent-center
+
+One terminal screen for every live Claude session, "waiting on you" first. Python 3, stdlib only.
+Copy `config.example.json` to `~/.claude/local/agent-center.json` and edit it (that folder is machine-only and never
+captured by the harness; `AGENT_CENTER_CONFIG` overrides the path). Installed by `terminal-setup.sh` as `~/.local/bin/agent-center`.
+
+## Config
+
+- `accounts`: `[{label, config}]`, one per Claude config folder.
+- `fleets`: fleet manifests to show (view only).
+- `refresh_seconds`: tick length (default 2).
+- `list_width` (default `"35%"`): how much of the `command` window the list takes; the loaned agent pane gets the
+  rest. Under 160 columns the list sits on top and `list_width` is its share of the height.
+- `layouts`: what a window gets after you jump to one of its panes (a "focus" window), by how many panes it has.
+  Keys are a pane count `"N"` or a range `"N-M"`; your entries override the defaults count by count. A value is
+  `"none"` (leave the window alone), a tmux layout name, or `{layout, main?, min_rows?, else?}`:
+  - `main` sizes the focus pane for `main-vertical` (width) or `main-horizontal` (height);
+  - `min_rows` + `else`: use `layout` only when the window is at least that many rows tall, otherwise `else`.
+
+  Defaults: 1 pane: nothing; 2: `even-horizontal`; 3: `main-vertical` 60%; 4: `main-vertical` 55% when the window is
+  40+ rows tall (the focus pane plus three stacked on the right), else `tiled` (2x2); 5-6: `main-vertical` 50%;
+  7-9: `tiled` (the focus pane is first, so it is top-left). More than 9 panes: `tiled`. A bad shape stops
+  agent-center at start with the key that is wrong.
+
+## Focus windows and `relayout`
+
+Enter on a row sets the window options `@agent_center_focus` (the pane) and `@agent_center_layout focus`, moves the
+pane to the first slot and applies the layout above. `agent-center relayout <window_id>` re-applies it, for tmux hooks
+(pane exited, split, killed) and fleet:
+
+- a window that is not in `focus` is never touched;
+- if the focus pane is gone, both options are cleared and the window goes `tiled`;
+- if the focus pane is on loan to the command window, nothing happens (it comes back to its slot);
+- a window that no longer exists is not an error (exit 0).
+- the command window (the one holding the TUI) gets `list_width` again. tmux shares a window resize out evenly
+  between the panes, not in proportion (observed: a 35% list grew to 41% when the window went from 172 to 300 columns),
+  so the TUI re-applies it on every resize, lend and give_back. To also cover a resize while the TUI is busy or dead,
+  hook it: `set-hook -g client-resized 'run-shell -b "agent-center relayout #{window_id}"'` (likewise
+  `client-session-changed`, `window-resized`).
+
+## Tests
+
+    python3 -m unittest test_agent_center.py     # unit tests, no tmux server needed
+    python3 -m unittest tests/e2e_isolated.py    # drives a private `tmux -L acc-e2e-<pid>` server only

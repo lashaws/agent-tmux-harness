@@ -1,0 +1,19 @@
+{
+  "accounts": [
+    {"label": "dev", "config": "~/.claude"},
+    {"label": "work", "config": "~/.claude-work"},
+    {"label": "alt", "config": "~/.claude-alt"},
+    {"label": "personal", "config": "~/.claude-personal"}
+  ],
+  "fleets": ["~/projects/example-fleet/manifest.json"],
+  "list_width": "35%",
+  "layouts": {
+    "1": "none",
+    "2": "even-horizontal",
+    "3": {"layout": "main-vertical", "main": "60%"},
+    "4": {"layout": "main-vertical", "main": "55%", "min_rows": 40, "else": "tiled"},
+    "5-6": {"layout": "main-vertical", "main": "50%"},
+    "7-9": "tiled"
+  },
+  "refresh_seconds": 2
+}
