@@ -70,7 +70,7 @@ for t in json.load(sys.stdin):
 cmd="${1:-status}"; shift || true
 case "$cmd" in
   start)
-    headless=0; throwaway=0; url=""
+    headless=""; throwaway=0; url=""  # empty, not 0: ${headless:+…} below fires on any non-empty value
     for a in "$@"; do case "$a" in
       --headless) headless=1 ;; --throwaway) throwaway=1 ;; *) url="$a" ;; esac; done
     if [ "$throwaway" = 1 ]; then

@@ -42,6 +42,10 @@ curator gates, egress rules and clinical-scope rules.
 - **Sleep mode** is Lashaw's `/sleep` (a time, or none for "when every session is done"). A hook then injects
   the away rules and the T-20 wrap-up warning into every live session; follow them. Never start it yourself.
 - **End a reply that leaves work open with a `Next:` line.**
+- **Background reports get one line.** When an agent, shell or monitor reports and nothing changes
+  for Lashaw, reply in one line (`⏳ verifier passed; implementer still running`). Don't re-explain
+  the plan. The tmux pane border shows the session title and its last `Next:` line, so Lashaw
+  doesn't scroll for them; a filler turn without a `Next:` line leaves that line as it was.
 - **Reserved decisions** (the shared "stop only for" rule) include, in life-wiki: egress,
   scope, spend tier, git-history rewrite and `curator-gate` items.
 - **End when it's done.** No "next steps", "you might also" or "one more thing" by default. If

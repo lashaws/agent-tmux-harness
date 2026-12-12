@@ -47,11 +47,6 @@
           },
           {
             "type": "command",
-            "command": "$HOME/.claude/hooks/stop-defer-guard.py",
-            "timeout": 5
-          },
-          {
-            "type": "command",
             "command": "$HOME/.claude/hooks/retry-guard.py",
             "timeout": 5
           },

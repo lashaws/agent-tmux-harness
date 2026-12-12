@@ -23,7 +23,9 @@
                           (its stdout, a possible block decision, passes through), clears the working
                           marker, and notifies only on a real flip: the turn ends `✓ done` and the
                           previous turn ended ⏳ or 👤 (a task-notification turn counts). An ordinary
-                          turn that ends done stays silent; notify-input-needed covers that.
+                          turn that ends done stays silent; notify-input-needed covers that. In tmux it also sets the pane
+                          option @pane_next to `next: <text>` from the reply's explicit Next line (unset when the
+                          turn ends done with none; filler turns leave it), shown on the pane border.
   session-state prompt    UserPromptSubmit hook: marks the session working.
   session-state threads   Run by hand (no longer a SessionStart hook, 2026-12-10): recaps recent sessions in this project (git repo
                           root, else the cwd) to Lashaw (systemMessage) and the model (additionalContext):
@@ -53,10 +55,12 @@ SESSION_STATE_CONFIGS (colon list) and SESSION_STATE_PROC_MATCH override the con
 process-name test for live sessions (tests). SESSION_STATE_DRY_RUN=1 makes `stop` print "NOTIFY <project>" instead of sending a notification.
 """
 
+import bisect
 import fnmatch
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -331,6 +335,7 @@ NOT_CODE_EXT = (".md", ".mdx", ".txt", ".rst", ".json", ".jsonc", ".yaml", ".yml
 UI_EXT = (".html", ".htm", ".css", ".scss", ".sass", ".less", ".jsx", ".tsx", ".vue", ".svelte", ".astro", ".swift", ".xib", ".storyboard")
 TEMP_PREFIXES = ("/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/", "$TMPDIR", "${TMPDIR}")
 MKTEMP_DIR = re.compile(r"/tmp\.[A-Za-z0-9]{4,}(?=/|$)")
+TIMESTAMP = re.compile(rb'"timestamp": ?"([^"]+)"')
 EXCLUDED_EDITORS = {"implementer", "verifier", "reviewer", "Explore"}  # their edits are not "the main session's own change"
 BASH_WRITE_FALLBACK = re.compile(r"(?:^|[\s;&|])(?:sed\s+-\w*i|perl\s+-\w*i|git\s+apply|patch|tee)\b|>>?\s*[^\s&>]")
 INTERP = re.compile(r"(?:^|[\s;&|(])(?:python3?|node|perl|ruby|osascript)\b")
@@ -588,7 +593,14 @@ def bash_writes(cmd: str, cwd: str = "") -> list[str]:
     env = {"HOME": str(HOME), **dict(re.findall(r"(?:^|[\s;&|])([A-Za-z_]\w*)=([^\s;&|]+)", cmd))}  # simple VAR=/path assignments in the same command
     out = [re.sub(r"\$\{?(\w+)\}?", lambda m: env.get(m.group(1), m.group(0)), p) for p in out]
     cds = [c.strip("'\"") for c in re.findall(r"(?:^|[;&|\n]\s*)cd\s+([^\s;&|]+)", original)]
-    base = next((c for c in reversed(cds) if c.startswith("/")), cwd)
+    base = cwd
+    for c in cds:  # each cd moves base: ~ and $HOME expand, a relative target resolves against the previous base; `cd -` / other $VAR keep it
+        c = re.sub(r"^\$\{?HOME\}?(?=/|$)", str(HOME), c)
+        c = os.path.expanduser(c) if c.startswith("~") else c
+        if c.startswith("/"):
+            base = os.path.normpath(c)
+        elif base and c != "-" and "$" not in c:
+            base = os.path.normpath(os.path.join(base, c))
     return [abs_path(p, base) for p in out]
 
 
@@ -683,9 +695,24 @@ def retry_state(transcript_path) -> dict:
                 report(tid.group(1), res.group(1).strip(), order)
 
     n_lines = 0
+    stamps: list[tuple[float, int]] = []  # (epoch seconds, position) of transcript entries, non-decreasing
+
+    def pos_at(ts) -> int | None:  # first entry at or after ts; n_lines when later than the last entry; None when ts is unusable
+        if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+            return None
+        i = bisect.bisect_left(stamps, (ts, -1))
+        return stamps[i][1] if i < len(stamps) else n_lines
     with open(transcript_path, "rb") as fh:
         for order, raw in enumerate(fh):
             n_lines = order + 1
+            tm = TIMESTAMP.search(raw)  # absolute time of each entry, to place subagent write-watch events by when they happened
+            if tm:
+                try:
+                    t = datetime.fromisoformat(tm.group(1).decode().replace("Z", "+00:00")).timestamp()
+                except ValueError:
+                    t = None
+                if t is not None and (not stamps or t >= stamps[-1][0]):
+                    stamps.append((t, order))
             if not (b"subagent_type" in raw or b"task-notification" in raw or (b"tool_use" in raw and (b"Edit" in raw or b"Write" in raw or b"Bash" in raw)) or b"agent-message" in raw or b"SendMessage" in raw
                     or (b"tool_result" in raw and any(t.encode() in raw for t in launches))):
                 continue
@@ -782,6 +809,7 @@ def retry_state(transcript_path) -> dict:
         for line in (ta_home() / "state" / "try-again" / f"writes-{Path(transcript_path).stem}.jsonl").read_text().splitlines():
             try:
                 ev = json.loads(line)
+                ev["paths"] = [x for x in ev.get("paths") or [] if not (isinstance(x, str) and watch_skipped(x))]  # churn logged before ww_watch skipped it
                 seen_writes[str(ev["tool_use_id"])] = ev
             except (ValueError, KeyError, TypeError):
                 continue
@@ -798,7 +826,8 @@ def retry_state(transcript_path) -> dict:
     for ev in seen_writes.values():
         who, kind, paths = str(ev.get("agent") or "main"), ev.get("agent_type"), [x for x in ev.get("paths") or [] if isinstance(x, str)]
         if who == "main":
-            main_edits.extend((bash_order.get(str(ev["tool_use_id"]), n_lines), p) for p in paths)
+            if str(ev["tool_use_id"]) in bash_order:  # an event for no Bash call of this transcript would sit at the end and never clear
+                main_edits.extend((bash_order[str(ev["tool_use_id"])], p) for p in paths)
         elif kind == "implementer":
             observed.setdefault(who, []).extend(paths)
     sdir = Path(transcript_path).parent / Path(transcript_path).stem / "subagents"
@@ -813,7 +842,9 @@ def retry_state(transcript_path) -> dict:
         reps = agents.get(aid, {}).get("reports") or []
         pos = reps[-1][0] if reps else n_lines  # still running or unknown: the edit counts as latest
         main_edits.extend((pos, p) for i, p in sub_edit_ids(f) if not covered(seen_writes.get(i), p))
-        main_edits.extend((pos, p) for ev in seen_writes.values() if ev.get("agent") == aid for p in ev.get("paths") or [])
+        for ev in seen_writes.values():
+            if ev.get("agent") == aid:
+                main_edits.extend((pos if (at := pos_at(ev.get("ts"))) is None else at, p) for p in ev.get("paths") or [])
     main_edits.sort()
 
     out: dict[str, dict] = {}
@@ -928,14 +959,21 @@ def ww_snapshot(top: str, data: dict | None = None) -> dict | None:
     return {"top": top, "head": head, "files": files}
 
 
-WATCH_SKIP = {"node_modules", ".git", "__pycache__"}
+WATCH_SKIP = {"node_modules", ".git", "__pycache__", ".trash"}  # .trash: Claude Code's skills sync empties into it, not the session
+
+
+def watch_skipped(path: str) -> bool:
+    """Harness churn, not the session's work: a WATCH_SKIP path component, skills/synced, or a .DS_Store. ww_watch never snapshots these and
+    retry_state ignores them in logged write-watch events (older logs recorded them)."""
+    parts = path.split("/")
+    return bool(WATCH_SKIP.intersection(parts)) or parts[-1] == ".DS_Store" or any(a == "skills" and b == "synced" for a, b in zip(parts, parts[1:]))
 WATCH_FILE_CAP, WATCH_MS_CAP = 5000, 100
 
 
 def watch_roots() -> list[str]:
     """Non-git places worth watching: <home>/write-watch-roots (one path per line) if present, else the harness defaults."""
     try:
-        return [os.path.expanduser(x.strip()) for x in (ta_home() / "write-watch-roots").read_text().splitlines() if x.strip()]
+        return [os.path.abspath(os.path.expanduser(x.strip())) for x in (ta_home() / "write-watch-roots").read_text().splitlines() if x.strip()]  # abspath drops a trailing slash
     except OSError:
         c = HOME / ".claude"
         return [str(c / d) for d in ("hooks", "bin", "agents", "skills", "commands", "local/hooks")] + [str(c / f) for f in ("settings.json", "CLAUDE.md", "agent-rules.md")]
@@ -952,8 +990,10 @@ def ww_watch(data: dict, roots: list[str] | None = None) -> tuple[dict, list[str
         else:
             walk = os.walk(root)
         for d, dirs, names in walk:
-            dirs[:] = [x for x in dirs if x not in WATCH_SKIP]
+            dirs[:] = [x for x in dirs if not watch_skipped(os.path.join(d, x))]  # Claude Code syncs claude.ai skills here, not the session
             for n in names:
+                if watch_skipped(os.path.join(d, n)):
+                    continue
                 try:
                     st = os.stat(os.path.join(d, n))
                     got[os.path.join(d, n)] = [st.st_size, st.st_mtime_ns]
@@ -1098,8 +1138,14 @@ def ww_finish(snap: Path) -> None:
         changed += [os.path.join(o["top"], p) for p in sorted(names)]
     ow = old.get("watch") or {}
     if old.get("watch_roots"):
-        nw, _ = ww_watch({"session_id": meta["session"], "cwd": meta.get("cwd", "")}, old["watch_roots"])
-        changed += sorted(p for p in set(ow) | set(nw) if ow.get(p, "absent") != nw.get(p, "absent"))
+        wdata = {"session_id": meta["session"], "cwd": meta.get("cwd", "")}
+        nw, done = ww_watch(wdata, old["watch_roots"])
+        gone = [r for r in old["watch_roots"] if r not in done and not os.path.exists(r)]  # deleted by the command: a real change, not a dropped walk
+        for r in set(old["watch_roots"]) - set(done) - set(gone):  # the post walk gave up on this root (file/time cap): its files are unknown, not deleted
+            ta_once("watch-cap-post-" + r) and ta_log(wdata, "watch-cap-post", root=r)
+        both = [r for r in old["watch_roots"] if r in done or r in gone]
+        under = lambda p: any(p == r or p.startswith(r + "/") for r in both)  # noqa: E731
+        changed += sorted(p for p in set(ow) | set(nw) if under(p) and ow.get(p, "absent") != nw.get(p, "absent"))
     foreign = ww_same_file(ww_foreign_edits(meta["session"], t0 / 1e9)) if changed else (lambda p: False)
     paths = list(dict.fromkeys(p for p in changed if is_code(p, meta.get("cwd", "")) and not foreign(p)))
     f = ta_marker(f"writes-{meta['session']}.jsonl")
@@ -1259,13 +1305,24 @@ def thread_file(cfg: Path, root: Path) -> Path:
     return cfg / "threads" / (re.sub(r"[^A-Za-z0-9]", "-", str(root)) + ".json")
 
 
-def next_step(reply: str) -> str:
-    clean = lambda t: " ".join(re.sub(r"[`*_#>]", "", t).split())  # noqa: E731
-    lines = [ln for ln in reply.splitlines() if ln.strip()]
-    for ln in lines:
+def clean_text(t: str) -> str:
+    return " ".join(re.sub(r"[`*_#>]", "", t).split())
+
+
+def explicit_next(reply: str) -> str:
+    """Cleaned text of the first explicit Next-style line, else ''."""
+    for ln in reply.splitlines():
         m = NEXT.match(ln)
         if m:
-            return clean(m.group(1))[:100]
+            return clean_text(m.group(1))
+    return ""
+
+
+def next_step(reply: str) -> str:
+    clean = clean_text
+    lines = [ln for ln in reply.splitlines() if ln.strip()]
+    if explicit_next(reply):
+        return explicit_next(reply)[:100]
     if not lines:
         return ""
     sentences = [x for x in re.split(r"(?<=[.!?])\s+", clean(lines[-1])) if x]
@@ -1368,6 +1425,23 @@ def notify(project: str) -> None:
     )
 
 
+def set_pane_next(reply: str, state: str) -> None:
+    nxt = explicit_next(reply)
+    if nxt:
+        args = ["set-option", "-p", "@pane_next", f"next: {nxt[:90]}"]
+    elif state == "✓ done":
+        args = ["set-option", "-pu", "@pane_next"]
+    else:
+        return  # filler or notification turn: keep the last explicit Next
+    pane = os.environ.get("TMUX_PANE")
+    if not pane or not shutil.which("tmux"):
+        return  # deliberate skip: not running inside tmux
+    args[2:2] = ["-t", pane]
+    r = subprocess.run(["tmux", *args], capture_output=True, text=True)
+    if r.returncode:
+        print(f"session-state: tmux {args[0]} @pane_next failed: {r.stderr.strip()}", file=sys.stderr)
+
+
 def hook(sub: str) -> int:
     raw = sys.stdin.read()
     try:
@@ -1398,6 +1472,7 @@ def hook(sub: str) -> int:
     if transcript:
         upsert_thread(cfg, session, data.get("cwd") or os.getcwd(), state, load_state(cfg / "session-state" / f"{session}.json"),
                       data.get("last_assistant_message") or "")
+    set_pane_next(data.get("last_assistant_message") or "", state)
     if state == "✓ done" and prev.startswith(("⏳", "👤")):
         notify(Path(data.get("cwd") or os.getcwd()).name)
     return 0
