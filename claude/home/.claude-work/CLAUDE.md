@@ -4,7 +4,7 @@
 
 The general defaults (finish the goal, approval stands, plain commands that survive wrapping, when
 to stop, end when done) live in `~/.claude/CLAUDE.md`, imported here because this config dir never
-loads that file on its own. These are the trueage additions.
+loads that file on its own. These are the __WORK_APP__ additions.
 
 @~/.claude/CLAUDE.md
 
@@ -14,7 +14,7 @@ Lashaw has written "complete this autonomously, spin up a browser to walk me thr
 otherwise finish on your own" in dozens of prompts. Assume it on every task.
 
 - If a step needs a human (sign-in, MFA, a secret, a console or desktop app), open the headed CDP
-  Chrome (the `agent-browser` skill; trueage specifics in memory live-test-walkthrough-recipe). Lashaw does only the sign-in; you drive the rest
+  Chrome (the `agent-browser` skill; __WORK_APP__ specifics in memory live-test-walkthrough-recipe). Lashaw does only the sign-in; you drive the rest
   and check it. For a desktop or SaaS tool, get the one sign-in, then drive it through its CLI or API.
 - Also stop for a design in Fred's zone that he hasn't approved.
 - Live checks and smoke tests go to a background `verifier`, so the browser work stays out of the
@@ -26,7 +26,7 @@ otherwise finish on your own" in dozens of prompts. Assume it on every task.
 - History: memories walk-through-everything, fix-obvious-followups-dont-ask,
   finish-the-goal-no-followups, cleanup-proactively.
 
-## trueage — merging PRs
+## __WORK_APP__ — merging PRs
 
 The rules (queue every non-draft PR in the build phase, rebasing, the delegated flow, prod
 break-glass) are in `docs/guides/WORKING_AGREEMENT.md` ("The delegated flow", "Prod break-glass"). Only

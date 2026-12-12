@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.lashaw.trueage-doc-steward</string>
+  <string>com.lashaw.__WORK_APP__-doc-steward</string>
   <key>ProgramArguments</key>
   <array>
     <string>/bin/bash</string>
