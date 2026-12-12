@@ -121,12 +121,14 @@ cmd_capture() {
   [ -f "$SCRUB_MAP" ] || { echo "No scrub map at $SCRUB_MAP: capture would publish private strings. Create it (real<TAB>placeholder per line)." >&2; exit 1; }
   # One frozen snapshot: tests and capture both use it, so a session editing live files can't split them.
   CAP_SNAP="$(mktemp -d)"; CAP_LOG="$(mktemp)"; CAP_MARK="$(mktemp)"; CAP_TMP=""
-  trap 'rm -rf "$CAP_SNAP" "$CAP_LOG" "$CAP_MARK" "$CAP_TMP"' EXIT
+  # The tests need a non-temp working dir: session-state ignores writes under /var/folders and tmp.XXXX dirs,
+  # so a test file run from inside the mktemp snapshot fails every guard check. Run it from ~/.cache instead.
+  mkdir -p "$HOME/.cache"; CAP_TESTS="$(mktemp -d "$HOME/.cache/harness-capture-XXXXXX")"
+  trap 'rm -rf "$CAP_SNAP" "$CAP_LOG" "$CAP_MARK" "$CAP_TMP" "$CAP_TESTS"' EXIT
   touch "$CAP_MARK"
   copy_tree "$HOME" "$CAP_SNAP"
-  mkdir -p "$CAP_SNAP/.harness-tests"
-  cp -p "$HERE/tests/test_harness.py" "$CAP_SNAP/.harness-tests/"
-  if ! HARNESS_BIN="$CAP_SNAP/.claude/bin" python3 -I "$CAP_SNAP/.harness-tests/test_harness.py" > "$CAP_LOG" 2>&1; then
+  cp -p "$HERE/tests/test_harness.py" "$CAP_TESTS/"
+  if ! HARNESS_BIN="$CAP_SNAP/.claude/bin" python3 -I "$CAP_TESTS/test_harness.py" > "$CAP_LOG" 2>&1; then
     grep -v '^PASS' "$CAP_LOG" >&2 || true
     local e changed=""
     while IFS= read -r e; do

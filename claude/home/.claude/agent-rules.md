@@ -15,10 +15,14 @@ subagents, SendMessage), use your tool's nearest equivalent.
 - **Start everything that isn't truly blocked.** Before writing "after X", "once X merges" or
   "waiting on X", check whether the step needs X's output, files or state. If it doesn't, start
   it now, in parallel. If it does, name the blocker on that line ("blocked by: the deploy, which
-  the live check reads"). A Stop hook blocks a reply once if it puts work off without a reason.
+  the live check reads"). Retired as a hook on 2026-12-10: 84% of its blocks only reworded a reply.
 - **Fewest words, still precise.** Bullets, numbered lists and one-line items over paragraphs, in
   replies and in docs. "I ran X and got Y" must read differently from "Y is probably why". No
   caveman-style shorthand.
+- **Files Lashaw opens must be clickable in tmux.** Claude Code: a markdown link to an absolute
+  `file://` URL. Codex and Gemini: never put a local file behind link text (Codex shows the
+  text and drops the path, so nothing is clickable; checked 2026-12-06). Write the absolute
+  path as plain text on its own line. Web URLs may be links in every tool.
 
 ## How the work gets done
 
