@@ -1196,6 +1196,23 @@ def ta_run(fn, data: dict) -> int:
     return 0
 
 
+CLAUDE_PROC: dict[tuple, float] = {}  # (pid, procStart, match) -> when the ps command last matched; spares a long-running importer a fork per call
+CLAUDE_PROC_TTL = 60
+
+
+def runs_claude(pid: int, proc_start, match: str) -> bool:
+    """Only a match is remembered (for 60 s, so a reused pid cannot stay a ghost); a miss is always re-checked."""
+    key = (pid, proc_start, match)
+    if time.time() - CLAUDE_PROC.get(key, -CLAUDE_PROC_TTL) < CLAUDE_PROC_TTL:
+        return True
+    cmd = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True).stdout
+    if match in cmd:
+        CLAUDE_PROC[key] = time.time()
+        return True
+    CLAUDE_PROC.pop(key, None)
+    return False
+
+
 def live_sessions(cfgs: list[Path] | None = None) -> list[dict]:
     """Sessions with a live claude process: <config>/sessions/<pid>.json whose pid is alive and runs claude."""
     if cfgs is None:
@@ -1209,13 +1226,64 @@ def live_sessions(cfgs: list[Path] | None = None) -> list[dict]:
                 e = json.loads(f.read_text())
                 pid = int(e["pid"])
                 os.kill(pid, 0)
-                cmd = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True).stdout
+                matched = runs_claude(pid, e.get("procStart"), match)
             except (OSError, ValueError, KeyError, TypeError):
                 continue
-            if match in cmd:
+            if matched:
                 hits = list((cfg / "projects").glob(f"*/{e.get('sessionId')}.jsonl"))
                 out.append({"cfg": cfg, "session": e.get("sessionId"), "pid": pid, "cwd": e.get("cwd", ""),
                             "status": e.get("status", ""), "waitingFor": e.get("waitingFor", ""), "transcript": hits[0] if hits else None})
+    return out
+
+
+PENDING_TAIL = 256 * 1024
+
+
+def one_line(v, n: int = 60) -> str:
+    t = " ".join(str(v).split())
+    return t if len(t) <= n else t[: n - 1] + "…"
+
+
+def pending_ask(transcript: Path) -> dict:
+    """What the session is stuck on, from the last ~256 KB of its transcript: {"tool", "input"} for the last
+    tool_use without a tool_result yet, plus "question" when an AskUserQuestion is open; {} when nothing is pending."""
+    with open(transcript, "rb") as f:
+        size = f.seek(0, os.SEEK_END)
+        start = max(0, size - PENDING_TAIL)
+        f.seek(max(0, start - 1))
+        data = f.read()
+        lines = data.splitlines()
+        if start and data[:1] != b"\n":  # the cut landed mid-line: that first line is partial
+            lines = lines[1:]
+    open_uses: dict[str, dict] = {}
+    for raw in lines:
+        try:
+            e = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(e, dict) or e.get("isSidechain"):
+            continue
+        content = (e.get("message") or {}).get("content")
+        if not isinstance(content, list):
+            continue
+        for b in content:
+            if not isinstance(b, dict):
+                continue
+            if b.get("type") == "tool_use" and e.get("type") == "assistant":
+                open_uses[b.get("id")] = b
+            elif b.get("type") == "tool_result":
+                open_uses.pop(b.get("tool_use_id"), None)
+    if not open_uses:
+        return {}
+    last = list(open_uses.values())[-1]
+    inp = last.get("input") if isinstance(last.get("input"), dict) else {}
+    short = inp.get("command") if isinstance(inp.get("command"), str) else next((v for v in inp.values() if isinstance(v, str)), "")
+    out = {"tool": last.get("name", ""), "input": one_line(short)}
+    for b in open_uses.values():
+        if b.get("name") == "AskUserQuestion":
+            qs = (b.get("input") or {}).get("questions") or []
+            if qs and isinstance(qs[0], dict) and qs[0].get("question"):
+                out["question"] = str(qs[0]["question"])
     return out
 
 

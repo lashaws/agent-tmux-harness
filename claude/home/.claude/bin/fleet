@@ -85,6 +85,18 @@ def run(args, cwd=None, env=None):
     return r.stdout
 
 
+def relayout(window, check=True):
+    """Tidy a window's panes: main-vertical if agent-center marked it `focus`, else tiled.
+    check=False is for cosmetic calls (the window may be gone): no error is raised."""
+    r = subprocess.run(["tmux", "show", "-wv", "-t", window, "@agent_center_layout"], capture_output=True, text=True)
+    layout = "main-vertical" if r.returncode == 0 and r.stdout.strip() == "focus" else "tiled"
+    args = ["tmux", "select-layout", "-t", window, layout]
+    if check:
+        run(args)
+    else:
+        subprocess.run(args, capture_output=True)
+
+
 def load_manifest(path):
     path = Path(path).resolve()
     m = json.loads(path.read_text())
@@ -347,9 +359,9 @@ def open_pane(m, name, prompt_file):
     session = window.split(":")[0]
     r = subprocess.run(["tmux", "display", "-p", "-t", window, "#{window_panes}"], capture_output=True, text=True)
     if r.returncode == 0 and int(r.stdout.strip()) < MAX_PANES:
-        run(["tmux", "select-layout", "-t", window, "tiled"])
+        relayout(window)
         pane = run(["tmux", "split-window", "-d", "-P", "-F", "#{pane_id}", "-t", window, "-c", str(repo), cmd]).strip()
-        run(["tmux", "select-layout", "-t", window, "tiled"])
+        relayout(window)
     else:
         pane = run(["tmux", "new-window", "-d", "-P", "-F", "#{pane_id}", "-t", f"{session}:", "-n", name, "-c", str(repo), cmd]).strip()
     return pane
@@ -433,7 +445,7 @@ def release(m, s, name, prs, no_pr=False):
     pane = s[name]["pane"]
     if pane and pane_alive(pane):
         run(["tmux", "kill-pane", "-t", pane])
-        subprocess.run(["tmux", "select-layout", "-t", m["window"], "tiled"], capture_output=True)  # cosmetic; the window may be gone
+        relayout(m["window"], check=False)  # cosmetic; the window may be gone
         log(f"killed pane {pane} of {name}")
     out = run(["bash", "scripts/git-tidy.sh"], cwd=m["_repo"]).strip().splitlines()
     log(f"tidy: {out[-1] if out else 'nothing to tidy'}")
