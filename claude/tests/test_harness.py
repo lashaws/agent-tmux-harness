@@ -826,5 +826,118 @@ stats = subprocess.run([str(B / "try-again"), "stats"], capture_output=True, tex
 print(stats.stdout, end="")
 check("stats: pass rate by attempt, counters", ("passed by attempt 1: 1/3" in stats.stdout, "passed by attempt 2: 2/3" in stats.stdout, "nudges" not in stats.stdout, "repeat-fail: 1" in stats.stdout, "main (own code/UI) verdicts by attempt: 1: fail=1; 2: pass=1" in stats.stdout, "retry-skipped: 2; last: r1 | r2  main-unverified: 1" in stats.stdout), (True,) * 6)
 
+# --- bash-guards.py and implementer-refuse.py (PreToolUse Bash hooks)
+BG, IR = H / "bash-guards.py", H / "implementer-refuse.py"
+bgm = SourceFileLoader("bgm", str(BG)).load_module()
+
+
+def hook(script, cmd, cwd="/tmp"):
+    r = subprocess.run([sys.executable, str(script)], input=json.dumps({"tool_input": {"command": cmd}, "cwd": cwd}), capture_output=True, text=True)
+    return r.returncode
+
+
+def guard(name, cmd, want, script=BG, cwd="/tmp"):
+    check(f"{script.name}: {name}", hook(script, cmd, cwd), want)
+
+
+guard(".env read refused", "cat .env", 2)
+guard(".env.local with a path refused", "grep KEY ./app/.env.local", 2)
+guard(".env.example allowed", "cat .env.example", 0)
+guard(".env.example.bak allowed", "cp .env.example .env.example.bak", 0)
+guard(".env.local.example allowed", "cat .env.local.example", 0)
+guard(".env.bak refused", "cat .env.bak", 2)
+guard(".env.production refused", "cat .env.production", 2)
+guard(".env.sample / .template allowed", "cat .env.sample .env.template", 0)
+guard("commit message mentioning .env allowed", 'git commit -m "stop reading .env"', 0)
+guard("quoted git add -A allowed", 'echo "git add -A"', 0)
+guard("git add -A refused", "git add -A", 2)
+guard("git add --all refused", "git add --all", 2)
+guard("git add . refused (after &&)", "ls && git add .", 2)
+guard("git add :/ refused", "git add :/", 2)
+guard("git add * refused", "git add '*'", 2)
+guard("git add explicit paths allowed", "git add a.py dir/b.py", 0)
+guard("git commit -am refused", 'git commit -am "x"', 2)
+guard("git commit --all refused", "git commit --all -m x", 2)
+guard("git commit -m allowed", 'git commit -m "add feature"', 0)
+guard("heredoc body mentioning git add -A allowed", "git commit -m \"$(cat <<'EOF'\ngit add -A\nEOF\n)\"", 0)
+guard("commit --no-verify refused", "git commit --no-verify -m x", 2)
+guard("push --no-verify refused", "git push --no-verify origin x", 2)
+guard("unbounded while refused", "while true; do sleep 1; done", 2)
+guard("unbounded until refused", "until ls /nope; do sleep 1; done", 2)
+guard("while with timeout allowed", "timeout 60 bash -c 'while true; do sleep 1; done'", 0)
+guard("while with $SECONDS allowed", "end=$((SECONDS+30)); while [ $SECONDS -lt $end ]; do sleep 1; done", 0)
+guard("while with date +%s allowed", "while [ $(date +%s) -lt 5 ]; do sleep 1; done", 0)
+guard("while read allowed", "while IFS= read -r l; do echo $l; done < f", 0)
+check("bash-guards.py: bad stdin exits 1", subprocess.run([sys.executable, str(BG)], input="not json", capture_output=True, text=True).returncode, 1)
+check("bash-guards.py: unbalanced quote exits 1", hook(BG, 'echo "oops'), 1)
+
+# default-branch rule: real throwaway repos beside this file
+gr = Path(WD) / "guard-repos-tmp"
+shutil.rmtree(gr, ignore_errors=True)
+gr.mkdir()
+
+
+def git(*a, cwd):
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=cwd, check=True, capture_output=True)
+
+
+try:
+    (gr / "remote.git").mkdir()
+    git("init", "--bare", "-b", "main", cwd=gr / "remote.git")
+    with_remote = gr / "withremote"
+    with_remote.mkdir()
+    git("init", "-b", "main", cwd=with_remote)
+    git("remote", "add", "origin", str(gr / "remote.git"), cwd=with_remote)
+    git("commit", "--allow-empty", "-m", "init", cwd=with_remote)
+    no_remote = gr / "noremote"
+    no_remote.mkdir()
+    git("init", "-b", "main", cwd=no_remote)
+    git("commit", "--allow-empty", "-m", "init", cwd=no_remote)
+    wr, nr = str(with_remote), str(no_remote)
+    guard("commit on main with a remote refused", "git commit -m x", 2, cwd=wr)
+    guard("commit via git -C refused", f"git -C {wr} commit -m x", 2)
+    guard("commit via earlier cd refused", f"cd {wr} && git commit -m x", 2)
+    guard("push with no refspec on main refused", "git push", 2, cwd=wr)
+    guard("push to main refused", "git push origin HEAD:main", 2, cwd=wr)
+    guard("push --delete allowed on main", "git push origin --delete x", 0, cwd=wr)
+    guard("push :branch allowed on main", "git push origin :x", 0, cwd=wr)
+    guard("commit with no remote on main allowed", "git commit -m x", 0, cwd=nr)
+    guard("push on main with no remote allowed", "git push", 0, cwd=nr)
+    git("switch", "-c", "feature", cwd=with_remote)
+    guard("commit on a feature branch allowed", "git commit -m x", 0, cwd=wr)
+    guard("push no refspec on a feature branch allowed", "git push", 0, cwd=wr)
+    guard("push feature to feature allowed", "git push origin feature", 0, cwd=wr)
+    guard("push feature to main refused", "git push origin feature:main", 2, cwd=wr)
+finally:
+    shutil.rmtree(gr, ignore_errors=True)
+
+# heavy runs: pure functions with a fake process list
+fake = [(10, 1, "npm run build"), (11, 10, "sh -c next build"), (12, 11, "node /x/next build"), (20, 1, "node /x/node_modules/.bin/vitest run"), (30, 1, "zsh -c ls"), (31, 1, "vitest run a.test.ts")]
+check("heavy: children of one build count once, file-scoped vitest ignored", bgm.count_heavy(fake, 999), 2)
+check("heavy: own pid and hook excluded", bgm.count_heavy([(1, 0, "docker build ."), (2, 0, "python3 bash-guards.py docker build")], 1), 0)
+check("heavy: bare vitest is heavy, file-scoped is not", (bgm.heavy_kind(["npx", "vitest"]), bgm.heavy_kind(["vitest", "run", "a.test.ts"])), ("vitest", None))
+for kind in ("npm run build", "next build", "docker build .", "pnpm build", "yarn build"):
+    check(f"heavy: {kind} is heavy", bool(bgm.heavy_kind(kind.split())), True)
+for running, want in ((1, "ok"), (2, "refused")):
+    try:
+        bgm.rule_heavy([["npm", "run", "build"]], [(i, 1, "docker build .") for i in range(100, 100 + running)])
+        got = "ok"
+    except bgm.Refuse:
+        got = "refused"
+    check(f"heavy: new build with {running} running -> {want}", got, want)
+bgm.rule_heavy([["ls"]], [(i, 1, "docker build .") for i in range(5)])  # raises if a non-heavy command were refused
+check("heavy: a non-heavy command is never refused", True, True)
+
+guard("gh pr merge refused", "gh pr merge 5 --squash", 2, IR)
+guard("git push refused", "git push origin x", 2, IR)
+guard("git -C push refused", "git -C /tmp/r push", 2, IR)
+guard("gh pr checks --watch refused", "gh pr checks 5 --watch", 2, IR)
+guard("gh run watch refused", "gh run watch 123", 2, IR)
+guard("gh pr checks without --watch allowed", "gh pr checks 5", 0, IR)
+guard("gh pr view allowed", "gh pr view 5", 0, IR)
+guard("git commit allowed", "git commit -m x", 0, IR)
+guard("quoted push text allowed", 'echo "git push"', 0, IR)
+check("implementer-refuse.py: bad stdin exits 1", subprocess.run([sys.executable, str(IR)], input="{}", capture_output=True, text=True).returncode, 1)
+
 print(f"{'FAILED' if fails else 'OK'}: {fails} failure(s)")
 sys.exit(1 if fails else 0)
