@@ -26,7 +26,8 @@ captured by the harness; `AGENT_CENTER_CONFIG` overrides the path). Installed by
 
 Enter on a row sets the window options `@agent_center_focus` (the pane) and `@agent_center_layout focus`, moves the
 pane to the first slot and applies the layout above. `agent-center relayout <window_id>` re-applies it, for tmux hooks
-(pane exited, split, killed) and fleet:
+(pane exited, killed, client resized) and fleet. A split or layout pick you make yourself (`prefix |`, `-`, `%`, `"`,
+`Space`, `M-1`..`M-5`) clears both options instead, so the window is yours again and later hooks leave it alone:
 
 - a window that is not in `focus` is never touched;
 - if the focus pane is gone, both options are cleared and the window goes `tiled`;
