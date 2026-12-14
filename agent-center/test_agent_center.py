@@ -1183,6 +1183,29 @@ class TestViewedAndBack(Patched):
             self.assertTrue(viewed("command\t@cmd\nother\t@x\n"))
             self.assertTrue(viewed("command\t@cmd\n", home=None))
 
+    def test_command_view_state_reasons(self):
+        import unittest.mock as mock
+        with mock.patch.object(ac, "tui_pane_id", lambda: "%T"):
+            def state(clients):
+                self.patch_tmux({"display-message": "@cmd\n", "list-clients": clients})
+                return ac.command_view_state("@home")
+            self.assertEqual(state("command\t@cmd\n"), "ok")
+            self.assertEqual(state(""), "no command client")
+            self.assertEqual(state("other\t@home\n"), "no command client")  # nobody on command wins
+            self.assertEqual(state("command\t@cmd\nother\t@home\n"), "home shown elsewhere")
+
+    def test_refused_stage_text(self):
+        row = {"kind": "tmux", "name": "bot", "pane": "%1"}
+        pane = {"session": "work", "window_index": "3", "dead": False}
+        text = ac.refused_stage_text(row, pane, ac.VIEW_ELSEWHERE)
+        self.assertEqual(text, "bot: open in another terminal (work:3)\n⏎ jumps there")
+        self.assertIsNone(ac.refused_stage_text(row, pane, ac.VIEW_NO_CLIENT))
+        self.assertIsNone(ac.refused_stage_text(row, pane, ac.VIEW_OK))
+        self.assertIsNone(ac.refused_stage_text(None, pane, ac.VIEW_ELSEWHERE))
+        self.assertIsNone(ac.refused_stage_text({"header": True, "kind": "tmux"}, pane, ac.VIEW_ELSEWHERE))
+        self.assertIsNone(ac.refused_stage_text(row, dict(pane, dead=True), ac.VIEW_ELSEWHERE))
+        self.assertIsNone(ac.refused_stage_text(row, None, ac.VIEW_ELSEWHERE))
+
     def test_back_uses_the_previous_session_first(self):
         fake = self.patch_tmux({"list-clients": "c1\thome\n"})
         ac.cmd_back("c1")

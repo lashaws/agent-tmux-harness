@@ -316,18 +316,18 @@ def tmux(*args: str) -> str:
 
 
 PANE_FMT = ("#{pane_id}\t#{window_id}\t#{session_name}\t#{pane_index}\t#{pane_active}\t#{window_active}\t#{session_attached}"
-            "\t#{pane_dead}\t#{@agent_center_stage}\t#{@pane_next}")
+            "\t#{pane_dead}\t#{@agent_center_stage}\t#{@pane_next}\t#{window_index}")
 
 
 def list_panes() -> dict[str, dict]:
     """Every pane of every session in ONE tmux call."""
     panes = {}
     for line in tmux("list-panes", "-a", "-F", PANE_FMT).splitlines():
-        f = (line.split("\t") + [""] * 10)[:10]
+        f = (line.split("\t") + [""] * 11)[:11]
         nxt = f[9][len("next: "):] if f[9].startswith("next: ") else f[9]
         panes[f[0]] = {"window": f[1], "session": f[2], "index": f[3], "active": f[4] == "1",
                        "window_active": f[5] == "1", "attached": int(f[6] or 0) > 0, "dead": f[7] == "1",
-                       "stage": f[8] == "1", "next": nxt}
+                       "stage": f[8] == "1", "next": nxt, "window_index": f[10]}
     return panes
 
 
@@ -458,20 +458,38 @@ def server_id() -> str:
     return tmux("display-message", "-p", "#{pid}:#{start_time}").strip()
 
 
-def command_viewed(home_window: str | None) -> bool:
-    """Should the loan stand? True when some client on session `command` is showing the command window (the one holding
-    the TUI), focused or not: switching to another macOS app clears tmux's `focused` flag but the stage must not blank.
-    False when no client is there, or when a client NOT on `command` is showing `home_window` (the lent agent's own
-    window), so a second terminal looking at that agent still sees its real pane."""
+VIEW_OK, VIEW_NO_CLIENT, VIEW_ELSEWHERE = "ok", "no command client", "home shown elsewhere"
+
+
+def command_view_state(home_window: str | None) -> str:
+    """Why the loan does or does not stand. VIEW_OK when some client on session `command` is showing the command window
+    (the one holding the TUI), focused or not: switching to another macOS app clears tmux's `focused` flag but the stage
+    must not blank. VIEW_NO_CLIENT when no client is there. VIEW_ELSEWHERE when one is, but a client NOT on `command` is
+    showing `home_window` (the lent agent's own window), so a second terminal looking at that agent still sees its real
+    pane."""
     command_win = tmux("display-message", "-p", "-t", tui_pane_id(), "#{window_id}").strip()
-    on_command = False
+    on_command = elsewhere = False
     for line in tmux("list-clients", "-F", "#{client_session}\t#{window_id}").splitlines():
         sess, _, win = line.partition("\t")
         if sess == COMMAND_SESSION:
             on_command = on_command or win == command_win
         elif home_window and win == home_window:
-            return False
-    return on_command
+            elsewhere = True
+    if not on_command:
+        return VIEW_NO_CLIENT
+    return VIEW_ELSEWHERE if elsewhere else VIEW_OK
+
+
+def command_viewed(home_window: str | None) -> bool:
+    return command_view_state(home_window) == VIEW_OK
+
+
+def refused_stage_text(row: dict | None, pane: dict | None, state: str) -> str | None:
+    """Stage text for a live tmux row whose loan was refused because another client shows its home window; None when
+    this is not that case (the caller picks STAGE_IDLE or the row's info)."""
+    if state != VIEW_ELSEWHERE or not row or row.get("header") or row["kind"] != "tmux" or not pane or pane["dead"]:
+        return None
+    return f"{row['name']}: open in another terminal ({pane['session']}:{pane['window_index']})\n⏎ jumps there"
 
 
 def relayout_command_window(list_width: str, target: str | None = None) -> None:
@@ -1258,14 +1276,15 @@ def tui(stdscr, cfg: dict) -> None:
             home = None
             if row and not row.get("header") and row["kind"] == "tmux" and row["pane"] in panes:
                 home = (center.loan.read() or {})["home_window"] if on_loan == row["pane"] else panes[row["pane"]]["window"]
-            viewed = command_viewed(home)
-            if viewed and row and not row.get("header") and row["kind"] == "tmux" and row["pane"] in panes \
+            state = command_view_state(home)
+            if state == VIEW_OK and row and not row.get("header") and row["kind"] == "tmux" and row["pane"] in panes \
                     and not panes[row["pane"]]["dead"] and (panes[row["pane"]]["session"] != COMMAND_SESSION or on_loan == row["pane"]):
                 center.loan.lend(row["pane"])
                 write_stage_text(f"on loan to the command center: {row['name']}")
             else:
                 warn = center.loan.give_back()
-                write_stage_text(STAGE_IDLE if not row or row.get("header") or row["kind"] == "tmux" else stage_info(row))
+                refused = refused_stage_text(row, panes.get(row["pane"]) if row and row["kind"] == "tmux" else None, state)
+                write_stage_text(refused or (STAGE_IDLE if not row or row.get("header") or row["kind"] == "tmux" else stage_info(row)))
                 if warn:
                     view.msg, view.msg_at = warn, time.time()
         except (RuntimeError, OSError, KeyError) as e:
