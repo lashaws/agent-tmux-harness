@@ -553,7 +553,7 @@ class Loan:
             if os.environ.get("AGENT_CENTER_TEST_DIE_AFTER_SWAP"):  # e2e hook: a crash between the swap and the record
                 os._exit(9)
             write_json_atomic(self.path, {**rec, "status": "lent"})
-            relayout_command_window(self.list_width, stages[0])  # the record is true by now: a failure here only costs the ratio
+            relayout_command_window(self.list_width, agent)  # the stage pane now sits in the agent's home window, so target the agent (in `command`); the record is true by now: a failure here only costs the ratio
 
     def give_back(self) -> str | None:
         """Return the loaned pane. Returns a warning line when the record had to be dropped, else None."""
@@ -612,7 +612,7 @@ class Loan:
 def ensure_stage(list_width: str = "35%") -> None:
     if not any(i["stage"] for i in list_panes().values()):
         make_stage(list_width)
-        relayout_command_window(list_width)
+    relayout_command_window(list_width)  # always: a respawned TUI or a new stage leaves the split at tmux's even share
 
 
 def ensure_command_session() -> str:
@@ -951,6 +951,36 @@ def cmd_back(client: str) -> int:
     if not others:
         die(f"no tmux session besides {COMMAND_SESSION} to go back to")
     tmux("switch-client", "-c", client, "-t", f"={max(others)[1]}")
+    return 0
+
+
+def cmd_new(client: str, kind: str, path: str, cfg: dict | None = None) -> int:
+    """`agent-center new -c <client> <h|v|window> <path>`: split or new window for a client that is in session `command`,
+    without ever creating a pane there (stray panes in `command` are never lendable and break the split). The target is
+    decided first: the loaned agent's home window if the client's active pane is the loaned agent, else the client's
+    previous non-command session (as `back`). Order: switch the client there (no client left on `command`, so the TUI
+    cannot re-lend), give the loan back, then split the target pane or add a window to the target session."""
+    if kind not in ("h", "v", "window"):
+        die(f"new: kind must be h, v or window, not {kind!r}")
+    loan = Loan(state_dir(), cfg).read()
+    active = tmux("display-message", "-p", "-c", client, "#{pane_id}").strip()
+    if loan and loan["agent"] == active:
+        home = loan["home_window"]
+        sess = tmux("display-message", "-p", "-t", home, "#{session_name}").strip()
+        tmux("switch-client", "-c", client, "-t", f"={sess}")
+        tmux("select-window", "-t", home)
+    else:
+        home = None
+        cmd_back(client)
+        sess = tmux("display-message", "-p", "-c", client, "#{session_name}").strip()
+    warn = Loan(state_dir(), cfg).give_back()
+    if warn:
+        print(f"agent-center: {warn}", file=sys.stderr)
+    if kind == "window":
+        tmux("new-window", "-t", f"={sess}:", "-c", path)
+    else:
+        target = active if home else tmux("display-message", "-p", "-c", client, "#{pane_id}").strip()
+        tmux("split-window", f"-{kind}", "-c", path, "-t", target)
     return 0
 
 
@@ -1385,6 +1415,8 @@ def main(argv: list[str]) -> int:
         return cmd_stage()
     if cmd == "back" and len(argv) == 3 and argv[1] == "-c":
         return cmd_back(argv[2])
+    if cmd == "new" and len(argv) == 5 and argv[1] == "-c":
+        return cmd_new(argv[2], argv[3], argv[4], cfg)
     try:
         if cmd == "snapshot" and argv[1:] == ["--json"]:
             print(json.dumps(Center(cfg).tick(), ensure_ascii=False, indent=1))
@@ -1395,7 +1427,7 @@ def main(argv: list[str]) -> int:
             return 0
     except RuntimeError as e:
         die(str(e))
-    print("usage: agent-center [run|open|ensure|back -c <client>|relayout <window>|stage|status-line|--version|snapshot --json|jump <id>]", file=sys.stderr)
+    print("usage: agent-center [run|open|ensure|back -c <client>|new -c <client> <h|v|window> <path>|relayout <window>|stage|status-line|--version|snapshot --json|jump <id>]", file=sys.stderr)
     return 2
 
 

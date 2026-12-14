@@ -1406,9 +1406,9 @@ class TestRound4(FakeServer):
 
     def test_lend_and_give_back_re_assert_the_list_width_of_the_command_window(self):
         self.loan.lend("%A")
-        self.assertEqual(self.cmd_relaid, ["%S"])  # the stage pane's window is the command window
+        self.assertEqual(self.cmd_relaid, ["%A"])  # the agent pane is now in the command window (the stage is in its home)
         self.loan.give_back()
-        self.assertEqual(self.cmd_relaid, ["%S", "%S"])  # and the stage pane is back there
+        self.assertEqual(self.cmd_relaid, ["%A", "%S"])  # and the stage pane is back there
 
     def test_a_failing_relayout_after_the_swap_back_is_reported_not_hidden(self):
         import unittest.mock as mock
