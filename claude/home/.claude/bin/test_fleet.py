@@ -1,4 +1,5 @@
 import importlib.machinery
+import io
 import importlib.util
 import json
 import os
@@ -12,6 +13,7 @@ _p = str(Path(__file__).resolve().parent / "fleet")
 _spec = importlib.util.spec_from_loader("fleet", importlib.machinery.SourceFileLoader("fleet", _p))
 fleet = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(fleet)
+fleet.SHARED_RULES = Path(tempfile.mkdtemp()) / "fleet-rules.md"  # never read the real shared rules
 
 
 def make(steps, max_running=6, gates=None):
@@ -51,6 +53,7 @@ class FleetTest(unittest.TestCase):
                 "apps/web/a.ts", "apps/web/sub/b.ts", "packages/db/x.sql", "packages/db/sub/y.sql", "README.md"]),
         }
         self.mocks = {k: p.start() for k, p in self.patches.items()}
+        mock.patch.object(fleet, "check_pane", return_value=None).start()
         self.addCleanup(mock.patch.stopall)
 
     def fleet(self, steps, running=(), **kw):
@@ -365,6 +368,383 @@ class RelayoutTest(unittest.TestCase):
 
     def test_unset_is_tiled(self):
         self.assertEqual(self._calls(0, ""), ["tmux", "select-layout", "-t", "home:1", "tiled"])
+
+
+def edge(n, why="needs their code"):
+    return {"step": n, "why": why}
+
+
+def wstep(n, blocked=(), after=()):
+    return {"prompt": f"prompts/{n}.txt", "blocked_by": list(blocked), "merge_after": list(after)}
+
+
+class MergedLintTest(unittest.TestCase):
+    def setUp(self):
+        fleet.log = lambda msg: None
+        for name, rv in (("usage_windows", OK_USAGE), ("waiting_names", []), ("machine_load", (0.1, 8.0)), ("ls_files", [])):
+            mock.patch.object(fleet, name, return_value=rv).start()
+        mock.patch.object(fleet, "check_pane", return_value=None).start()
+        self.addCleanup(mock.patch.stopall)
+
+    def gh(self, state):
+        return mock.patch.object(fleet, "run", side_effect=lambda a, cwd=None, env=None: json.dumps({"state": state}) if a[0] == "gh" else "")
+
+    def test_merged_refuses_unmerged_pr(self):
+        m = fleet.load_manifest(make({"a": step("a")}))
+        s = fleet.load_state(m)
+        with self.gh("OPEN"), self.assertRaisesRegex(fleet.FleetError, "not MERGED"):
+            fleet.merged(m, s, "a", [5])
+        self.assertEqual(s["a"]["state"], "pending")
+
+    def test_merged_unblocks_dependents_and_keeps_pane(self):
+        m = fleet.load_manifest(make({"a": step("a"), "b": wstep("b", [edge("a")])}))
+        s = fleet.load_state(m)
+        s["a"].update(state="running", pane="%1")
+        with self.gh("MERGED"), mock.patch.object(fleet, "open_pane", return_value="%2"), \
+             mock.patch.object(fleet, "pane_alive") as alive:
+            opened = fleet.merged(m, s, "a", [5])
+        self.assertEqual(opened, ["b"])
+        self.assertEqual((s["a"]["state"], s["a"]["pane"], s["a"]["prs"]), ("merged", "%1", [5]))
+        alive.assert_not_called()
+
+    def test_release_after_merged(self):
+        m = fleet.load_manifest(make({"a": step("a")}))
+        s = fleet.load_state(m)
+        s["a"].update(state="merged", pane="%1", prs=[5])
+        with self.gh("MERGED"), mock.patch.object(fleet, "session_file", return_value=None), \
+             mock.patch.object(fleet, "pane_alive", return_value=False):
+            fleet.release(m, s, "a", [5])
+        self.assertEqual(s["a"]["state"], "released")
+
+    def test_lint_clean_and_critical_path(self):
+        p = make({"a": step("a"), "b": wstep("b", [edge("a")]), "c": wstep("c", [edge("b")]),
+                  "d": wstep("d", [edge("a")], [edge("c")])})
+        self.assertEqual(fleet.lint(p), ["a", "b", "c"])
+
+    def test_lint_fails_missing_why_unknown_and_cycle(self):
+        with self.assertRaisesRegex(fleet.FleetError, "b: blocked_by edge to a has no why"):
+            fleet.lint(make({"a": step("a"), "b": step("b", "a")}))
+        with self.assertRaisesRegex(fleet.FleetError, "unknown step 'ghost'"):
+            fleet.lint(make({"a": wstep("a", [edge("ghost")])}))
+        with self.assertRaisesRegex(fleet.FleetError, "cycle in blocked_by"):
+            fleet.lint(make({"a": wstep("a", [edge("b")]), "b": wstep("b", [edge("a")])}))
+
+    def test_launch_refuses_on_lint_failure(self):
+        p = make({"a": step("a"), "b": step("b", "a")})
+        with mock.patch.object(fleet, "launch") as la:
+            with self.assertRaises(fleet.FleetError):
+                fleet.main(["launch", str(p)])
+            la.assert_not_called()
+            fleet.main(["launch", str(p), "--legacy-ok"])
+            la.assert_called_once()
+
+    def test_rules_and_merge_after_line_appended(self):
+        p = make({"a": step("a"), "b": wstep("b", after=[edge("a"), edge("c")]), "c": step("c")})
+        (p.parent / "rules.md").write_text("RULE ONE\n")
+        m = fleet.load_manifest(p)
+        self.assertEqual(fleet.compose_prompt(m, "a"), "do a\n\nRULE ONE\n")
+        self.assertEqual(fleet.compose_prompt(m, "b"), "do b\n\nRULE ONE\n\nQueue your PRs only after these steps have merged: "
+                         "a, c (check with gh pr list --state merged).\n")
+        self.assertEqual(fleet.compose_prompt(m, "a", rules=False), "do a")
+
+    def test_shared_rules_come_before_fleet_rules(self):
+        p = make({"a": step("a"), "b": wstep("b", after=[edge("a")])})
+        (p.parent / "rules.md").write_text("RULE ONE\n")
+        fleet.SHARED_RULES.write_text("SHARED\n")
+        try:
+            m = fleet.load_manifest(p)
+            self.assertEqual(fleet.compose_prompt(m, "a"), "do a\n\nSHARED\n\nRULE ONE\n")
+            self.assertTrue(fleet.compose_prompt(m, "b").startswith("do b\n\nSHARED\n\nRULE ONE\n\nQueue your PRs"))
+            self.assertEqual(fleet.compose_prompt(m, "a", rules=False), "do a")
+            (p.parent / "rules.md").unlink()
+            self.assertEqual(fleet.compose_prompt(m, "a"), "do a\n\nSHARED\n")
+        finally:
+            fleet.SHARED_RULES.unlink()
+
+    def test_no_rules_file_appends_nothing_but_merge_after_line(self):
+        m = fleet.load_manifest(make({"a": step("a"), "b": wstep("b", after=[edge("a")])}))
+        self.assertEqual(fleet.compose_prompt(m, "a"), "do a")
+        self.assertNotIn("RULE", fleet.compose_prompt(m, "b"))
+        self.assertIn("only after these steps have merged: a", fleet.compose_prompt(m, "b"))
+
+    def test_launch_writes_composed_prompt_for_pane(self):
+        p = make({"a": step("a")})
+        (p.parent / "rules.md").write_text("RULE ONE\n")
+        m = fleet.load_manifest(p)
+        s = fleet.load_state(m)
+        with mock.patch.object(fleet, "open_pane", return_value="%1") as op:
+            fleet.launch(m, s)
+        self.assertEqual(op.call_args[0][2].read_text(), "do a\n\nRULE ONE\n")
+
+    def test_dry_run_prints_prompt_tail(self):
+        p = make({"a": step("a")})
+        (p.parent / "rules.md").write_text("RULE ONE\n")
+        m = fleet.load_manifest(p)
+        with mock.patch("builtins.print") as pr:
+            fleet.launch(m, fleet.load_state(m), dry=True)
+        self.assertIn("RULE ONE", "\n".join(str(c.args[0]) for c in pr.call_args_list))
+
+
+class GoalTest(unittest.TestCase):
+    def setUp(self):
+        fleet.log = lambda msg: None
+        for name, rv in (("usage_windows", OK_USAGE), ("waiting_names", []), ("machine_load", (0.1, 8.0)), ("ls_files", [])):
+            mock.patch.object(fleet, name, return_value=rv).start()
+        self.addCleanup(mock.patch.stopall)
+
+    def goal_manifest(self, body="/goal do a\n", extra=None):
+        p = make({"a": step("a")})
+        (p.parent / "prompts" / "a.txt").write_text(body)
+        (p.parent / "rules.md").write_text("RULE " * 2000)
+        if extra:
+            man = json.loads(p.read_text())
+            man.update(extra)
+            p.write_text(json.dumps(man))
+        return p
+
+    def test_goal_prompt_gets_short_goal_under_limit(self):
+        p = self.goal_manifest(body="/goal do a\n" + "x" * 3000, extra={"orchestrator": "Boss"})
+        m = fleet.load_manifest(p)
+        s = fleet.load_state(m)
+        with mock.patch.object(fleet, "open_pane", return_value="%1") as op, \
+             mock.patch.object(fleet, "check_pane", return_value=None):
+            fleet.launch(m, s)
+        composed = p.parent / ".fleet-prompts" / "a.txt"
+        self.assertGreater(len(composed.read_text()), 10000)
+        goal = op.call_args[0][2].read_text()
+        self.assertTrue(goal.startswith("/goal Finish fleet step a exactly as briefed in " + str(composed.resolve())))
+        self.assertIn("session 'Boss'", goal)
+        self.assertLess(len(goal), 4000)
+
+    def test_orchestrator_defaults(self):
+        m = fleet.load_manifest(self.goal_manifest())
+        self.assertIn("session '__WORK_FLEET_ORCHESTRATOR__'", fleet.short_goal("a", Path("/x/a.txt"), m))
+
+    def test_non_goal_prompt_keeps_old_path(self):
+        m = fleet.load_manifest(self.goal_manifest(body="plain brief\n"))
+        s = fleet.load_state(m)
+        with mock.patch.object(fleet, "open_pane", return_value="%1") as op, \
+             mock.patch.object(fleet, "check_pane", return_value=None):
+            fleet.launch(m, s)
+        self.assertEqual(op.call_args[0][2], m["_dir"] / ".fleet-prompts" / "a.txt")
+        self.assertTrue(op.call_args[0][2].read_text().startswith("plain brief"))
+
+    def test_lint_fails_on_over_long_goal(self):
+        p = self.goal_manifest(extra={"orchestrator": "O" * 4000})
+        with self.assertRaisesRegex(fleet.FleetError, "a: short goal is .* characters"):
+            fleet.lint(p)
+        fleet.lint(self.goal_manifest())
+
+    def test_check_pane_finds_errors_and_waits(self):
+        waits = []
+        for text, want in (("hi\nGoal condition is limited to 4000 characters\n", "Goal condition is limited to 4000 characters"),
+                           ("ok\nError: boom\n", "Error: boom"), ("all fine\n", None)):
+            with mock.patch.object(fleet, "run", return_value=text):
+                self.assertEqual(fleet.check_pane("%1", waits.append), want)
+        self.assertEqual(waits, [fleet.LAUNCH_WAIT] * 3)
+
+    def test_launch_marks_failed_on_error_and_exits_loud(self):
+        m = fleet.load_manifest(self.goal_manifest())
+        s = fleet.load_state(m)
+        with mock.patch.object(fleet, "open_pane", return_value="%1"), \
+             mock.patch.object(fleet, "run", return_value="Goal condition is limited to 4000 characters\n"):
+            with self.assertRaisesRegex(fleet.FleetError, "a: Goal condition is limited"):
+                fleet.launch(m, s, wait=lambda n: None)
+        s2 = fleet.load_state(m)
+        self.assertEqual((s2["a"]["state"], s2["a"]["reason"]), ("failed", "Goal condition is limited to 4000 characters"))
+        with mock.patch("builtins.print") as pr:
+            fleet.status(m, s2)
+        self.assertIn("FAILED: Goal condition is limited", "\n".join(str(c.args[0]) for c in pr.call_args_list))
+
+    def test_launch_stays_running_when_pane_is_clean(self):
+        m = fleet.load_manifest(self.goal_manifest())
+        s = fleet.load_state(m)
+        with mock.patch.object(fleet, "open_pane", return_value="%1"), \
+             mock.patch.object(fleet, "run", return_value="Welcome to Claude\n"):
+            fleet.launch(m, s, wait=lambda n: None)
+        self.assertEqual(fleet.load_state(m)["a"]["state"], "running")
+
+
+
+WORKING_PANE = "some output\n✻ Cogitated for 13h 47m 22s\n\n  ⚙ working  esc to interrupt\n"
+IDLE_PANE = "done it\n✻ Cogitated for 2m 1s\n\n❯ \n  ✓ done\n"
+WAIT_PANE = "question?\n❯ \n  👤 waiting on you\n"
+STUCK_PANE = "  ◯ implementer  Running check:quick validation checks   13h 15m 7s\n\n  ⚙ working\n"
+SHORT_ROW_PANE = "  ◯ implementer  Running tests   4m 3s\n\n  ⚙ working\n"
+DEAD_PANE = "Resume this session with:\n  claude --resume abc\n"
+
+
+class ClassifyTest(unittest.TestCase):
+    def test_classes(self):
+        c = fleet.classify_pane
+        self.assertEqual(c(WORKING_PANE, "2.1.346")[0], "working")
+        self.assertEqual(c("x\nesc to interrupt\n", "node")[0], "working")
+        self.assertEqual(c(IDLE_PANE, "2.1.346")[0], "idle")
+        self.assertEqual(c(WAIT_PANE, "2.1.346")[0], "waiting")
+        self.assertEqual(c(DEAD_PANE, "2.1.346")[0], "dead")
+        self.assertEqual(c(IDLE_PANE, "zsh")[0], "dead")
+        self.assertEqual(c(IDLE_PANE, "bash")[0], "dead")
+
+    def test_stuck_names_the_subagent_row(self):
+        cls, detail = fleet.classify_pane(STUCK_PANE, "2.1.346")
+        self.assertEqual(cls, "stuck")
+        self.assertIn("Running check:quick", detail)
+        self.assertEqual(fleet.classify_pane("  ◯ a  doing   45m 3s\n", "x")[0], "stuck")
+        self.assertEqual(fleet.classify_pane("  ◯ a  doing   30m\n", "x")[0], "stuck")
+
+    def test_short_row_and_finished_turn_line_are_not_stuck(self):
+        self.assertEqual(fleet.classify_pane(SHORT_ROW_PANE, "x")[0], "working")
+        self.assertEqual(fleet.classify_pane("✻ Cogitated for 13h 47m 22s\n❯ \n  ✓ done\n", "x")[0], "idle")
+
+
+class WatchTest(unittest.TestCase):
+    def setUp(self):
+        fleet.log = lambda msg: None
+        self.addCleanup(mock.patch.stopall)
+        self.sent = []
+        self.pane_text = IDLE_PANE
+        self.cmd = "2.1.346"
+
+    def tmux(self, args, *a, **k):
+        if args[:2] == ["tmux", "list-panes"]:
+            return "%1 " + self.cmd + "\n"
+        if args[:2] == ["tmux", "capture-pane"]:
+            return self.pane_text
+        if args[:2] == ["tmux", "send-keys"]:
+            self.sent.append(args[2:])
+            return ""
+        raise AssertionError(args)
+
+    def setup_fleet(self, **kw):
+        m = fleet.load_manifest(make({"a": step("a")}, **kw))
+        s = fleet.load_state(m)
+        s["a"].update(state="running", pane="%1")
+        mock.patch.object(fleet, "run", side_effect=self.tmux).start()
+        mock.patch.object(fleet, "newest_session_id", return_value="sid-1").start()
+        return m, s
+
+    def round(self, m, s, t, **kw):
+        with mock.patch("sys.stdout", new=io.StringIO()) as out:
+            fleet.watch_round(m, s, clock=lambda: t, wait=lambda n: None, **kw)
+        return out.getvalue()
+
+    def test_nudge_once_per_idle_period_and_rearms(self):
+        m, s = self.setup_fleet()
+        self.round(m, s, T0)  # first seen idle
+        self.assertEqual(self.sent, [])
+        self.round(m, s, T0 + 9 * 60)
+        self.assertEqual(self.sent, [])
+        out = self.round(m, s, T0 + 10 * 60)
+        self.assertIn("NUDGE a", out)
+        self.assertEqual(len(self.sent), 2)  # text, then Enter
+        self.assertEqual(self.sent[0][:2], ["-l", "-t"])
+        self.assertIn("claim <item> a", self.sent[0][3])
+        self.assertIn("backlog.md", self.sent[0][3])
+        self.assertEqual(self.sent[1], ["-t", "%1", "Enter"])
+        self.round(m, s, T0 + 30 * 60)
+        self.assertEqual(len(self.sent), 2)  # not again in the same period
+        self.pane_text = WORKING_PANE
+        self.round(m, s, T0 + 31 * 60)
+        self.pane_text = IDLE_PANE
+        self.round(m, s, T0 + 32 * 60)
+        self.round(m, s, T0 + 43 * 60)
+        self.assertEqual(len(self.sent), 4)  # re-armed after working
+
+    def test_threshold_is_a_gate(self):
+        m, s = self.setup_fleet(gates={"idle_nudge_min": 3})
+        self.round(m, s, T0)
+        self.round(m, s, T0 + 3 * 60)
+        self.assertEqual(len(self.sent), 2)
+
+    def test_dry_run_sends_nothing(self):
+        m, s = self.setup_fleet()
+        self.round(m, s, T0, dry=True)
+        out = self.round(m, s, T0 + 600, dry=True)
+        self.assertIn("[dry-run] would type into %1", out)
+        self.assertEqual(self.sent, [])
+
+    def test_waiting_noted_once(self):
+        m, s = self.setup_fleet()
+        self.pane_text = WAIT_PANE
+        self.assertIn("NOTE a", self.round(m, s, T0))
+        self.assertNotIn("NOTE a", self.round(m, s, T0 + 300))
+        self.assertEqual(self.sent, [])
+
+    def test_stuck_alerts_every_round(self):
+        m, s = self.setup_fleet()
+        self.pane_text = STUCK_PANE
+        out = self.round(m, s, T0)
+        self.assertIn("ALERT a: stuck subagent", out)
+        self.assertIn("13h 15m 7s", out)
+        self.assertEqual(self.sent, [])
+
+    def test_dead_alerts_with_resume_hint_and_does_not_resume_by_default(self):
+        m, s = self.setup_fleet()
+        self.cmd = "zsh"
+        out = self.round(m, s, T0)
+        self.assertIn("ALERT a: dead", out)
+        self.assertIn("claude --resume sid-1 -n a", out)
+        self.assertIn(".claude/worktrees/a", out)
+        self.assertEqual(self.sent, [])
+        self.assertIn("dead=1", out)
+
+    def test_resume_dead_resumes_then_sends_goal_once(self):
+        m, s = self.setup_fleet()
+        (m["_dir"] / ".fleet-prompts").mkdir()
+        (m["_dir"] / ".fleet-prompts" / "a.txt").write_text("brief")
+        self.cmd = "zsh"
+        self.round(m, s, T0, resume_dead=True)
+        typed = [x[3] for x in self.sent if x[0] == "-l"]
+        self.assertEqual(len(typed), 2)
+        self.assertIn("claude --resume sid-1 -n a", typed[0])
+        self.assertTrue(typed[1].startswith("/goal") and len(typed[1]) < 600)
+        self.assertIn(".fleet-prompts/a.txt", typed[1])
+        self.assertIn("git state", typed[1])
+        self.round(m, s, T0 + 300, resume_dead=True)
+        self.assertEqual(len([x for x in self.sent if x[0] == "-l"]), 2)  # not resumed again within the gap
+
+    def test_gone_pane_is_dead_and_pending_steps_are_skipped(self):
+        m, s = self.setup_fleet()
+        s["a"]["pane"] = "%9"
+        out = self.round(m, s, T0)
+        self.assertIn("dead (pane is gone)", out)
+        s["a"]["state"] = "pending"
+        self.assertNotIn("ALERT", self.round(m, s, T0 + 1))
+
+
+class BacklogTest(unittest.TestCase):
+    def setUp(self):
+        fleet.log = lambda msg: None
+        self.m = fleet.load_manifest(make({"a": step("a")}))
+        self.path = self.m["_dir"] / "backlog.md"
+        self.path.write_text("# Backlog\n\n- [ ] B1 first thing\n- [~] B2 (claimed by a) second\n- [x] B3 third\n- [ ] B4 fourth\n")
+
+    def test_backlog_lists_open_and_claimed(self):
+        with mock.patch("sys.stdout", new=io.StringIO()) as out:
+            fleet.backlog(self.m)
+        text = out.getvalue()
+        self.assertIn("open     B1 first thing", text)
+        self.assertIn("claimed  B2 (claimed by a) second", text)
+        self.assertIn("B4", text)
+        self.assertNotIn("B3", text)
+
+    def test_claim_and_done(self):
+        self.assertEqual(fleet.backlog_set(self.m, "B1", "~", "a"), "- [~] B1 (claimed by a) first thing")
+        self.assertIn("- [~] B1 (claimed by a) first thing\n", self.path.read_text())
+        with self.assertRaises(fleet.FleetError):
+            fleet.backlog_set(self.m, "B1", "~", "a")  # no longer open
+        with self.assertRaises(fleet.FleetError):
+            fleet.backlog_set(self.m, "B3", "~", "a")  # done
+        fleet.backlog_set(self.m, "B4", "x")
+        self.assertIn("- [x] B4 fourth", self.path.read_text())
+        self.assertTrue(self.path.read_text().startswith("# Backlog\n"))
+        with self.assertRaises(fleet.FleetError):
+            fleet.backlog_set(self.m, "B9", "x")
+
+    def test_missing_backlog_fails_loud(self):
+        self.path.unlink()
+        with self.assertRaises(fleet.FleetError):
+            fleet.backlog(self.m)
 
 
 if __name__ == "__main__":

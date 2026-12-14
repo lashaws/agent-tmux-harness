@@ -9,6 +9,7 @@
 # Personal account (~/.claude)
 .claude/CLAUDE.md
 .claude/agent-rules.md
+.claude/fleet-rules.md
 .claude/settings.json
 .claude/statusline.sh
 .claude/statusline-personal.sh
