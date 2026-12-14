@@ -458,13 +458,20 @@ def server_id() -> str:
     return tmux("display-message", "-p", "#{pid}:#{start_time}").strip()
 
 
-def command_viewed(focus_events: bool) -> bool:
-    """Is some client on session `command` (and, when tmux reports focus, focused)?"""
-    for line in tmux("list-clients", "-F", "#{client_session}\t#{client_flags}").splitlines():
-        sess, _, flags = line.partition("\t")
-        if sess == COMMAND_SESSION and (not focus_events or "focused" in flags.split(",")):
-            return True
-    return False
+def command_viewed(home_window: str | None) -> bool:
+    """Should the loan stand? True when some client on session `command` is showing the command window (the one holding
+    the TUI), focused or not: switching to another macOS app clears tmux's `focused` flag but the stage must not blank.
+    False when no client is there, or when a client NOT on `command` is showing `home_window` (the lent agent's own
+    window), so a second terminal looking at that agent still sees its real pane."""
+    command_win = tmux("display-message", "-p", "-t", tui_pane_id(), "#{window_id}").strip()
+    on_command = False
+    for line in tmux("list-clients", "-F", "#{client_session}\t#{window_id}").splitlines():
+        sess, _, win = line.partition("\t")
+        if sess == COMMAND_SESSION:
+            on_command = on_command or win == command_win
+        elif home_window and win == home_window:
+            return False
+    return on_command
 
 
 def relayout_command_window(list_width: str, target: str | None = None) -> None:
@@ -546,7 +553,7 @@ class Loan:
             if os.environ.get("AGENT_CENTER_TEST_DIE_AFTER_SWAP"):  # e2e hook: a crash between the swap and the record
                 os._exit(9)
             write_json_atomic(self.path, {**rec, "status": "lent"})
-            relayout_command_window(self.list_width, stages[0])  # the record is true by now: a failure here only costs the ratio
+            relayout_command_window(self.list_width, agent)  # the stage pane now sits in the agent's home window, so target the agent (in `command`); the record is true by now: a failure here only costs the ratio
 
     def give_back(self) -> str | None:
         """Return the loaned pane. Returns a warning line when the record had to be dropped, else None."""
@@ -605,7 +612,7 @@ class Loan:
 def ensure_stage(list_width: str = "35%") -> None:
     if not any(i["stage"] for i in list_panes().values()):
         make_stage(list_width)
-        relayout_command_window(list_width)
+    relayout_command_window(list_width)  # always: a respawned TUI or a new stage leaves the split at tmux's even share
 
 
 def ensure_command_session() -> str:
@@ -947,6 +954,36 @@ def cmd_back(client: str) -> int:
     return 0
 
 
+def cmd_new(client: str, kind: str, path: str, cfg: dict | None = None) -> int:
+    """`agent-center new -c <client> <h|v|window> <path>`: split or new window for a client that is in session `command`,
+    without ever creating a pane there (stray panes in `command` are never lendable and break the split). The target is
+    decided first: the loaned agent's home window if the client's active pane is the loaned agent, else the client's
+    previous non-command session (as `back`). Order: switch the client there (no client left on `command`, so the TUI
+    cannot re-lend), give the loan back, then split the target pane or add a window to the target session."""
+    if kind not in ("h", "v", "window"):
+        die(f"new: kind must be h, v or window, not {kind!r}")
+    loan = Loan(state_dir(), cfg).read()
+    active = tmux("display-message", "-p", "-c", client, "#{pane_id}").strip()
+    if loan and loan["agent"] == active:
+        home = loan["home_window"]
+        sess = tmux("display-message", "-p", "-t", home, "#{session_name}").strip()
+        tmux("switch-client", "-c", client, "-t", f"={sess}")
+        tmux("select-window", "-t", home)
+    else:
+        home = None
+        cmd_back(client)
+        sess = tmux("display-message", "-p", "-c", client, "#{session_name}").strip()
+    warn = Loan(state_dir(), cfg).give_back()
+    if warn:
+        print(f"agent-center: {warn}", file=sys.stderr)
+    if kind == "window":
+        tmux("new-window", "-t", f"={sess}:", "-c", path)
+    else:
+        target = active if home else tmux("display-message", "-p", "-c", client, "#{pane_id}").strip()
+        tmux("split-window", f"-{kind}", "-c", path, "-t", target)
+    return 0
+
+
 def load_relayout_config() -> dict:
     """Just `layouts` and `list_width` of the config (no account-folder checks): `relayout` runs from tmux hooks and must stay cheap."""
     path = Path(os.environ.get("AGENT_CENTER_CONFIG") or DEFAULT_CONFIG)
@@ -1208,8 +1245,9 @@ def tui(stdscr, cfg: dict) -> None:
     footer_help = " ↑↓ move  ⏎ jump  → type into the loaned pane  tab next lane  r refresh  q quit"
 
     def sync_loan():
-        """Settle the loan: lend the selected live tmux pane, but only while a client is looking at `command`; otherwise
-        give it back (the agent's own window must hold its real pane whenever Lashaw is there)."""
+        """Settle the loan: lend the selected live tmux pane while a client is attached to `command` showing the command
+        window (focused or not); otherwise give it back: no client there, or a client is showing the agent's own window
+        (the home window: the loan's `home_window` while lent, else the pane's window)."""
         nonlocal synced, loan_dirty
         synced, loan_dirty = view.sel_id, False
         row = view.selected()
@@ -1217,7 +1255,10 @@ def tui(stdscr, cfg: dict) -> None:
             panes = center.list_panes()
             center.panes = panes
             on_loan = (center.loan.read() or {}).get("agent")
-            viewed = command_viewed(center.focus_on())
+            home = None
+            if row and not row.get("header") and row["kind"] == "tmux" and row["pane"] in panes:
+                home = (center.loan.read() or {})["home_window"] if on_loan == row["pane"] else panes[row["pane"]]["window"]
+            viewed = command_viewed(home)
             if viewed and row and not row.get("header") and row["kind"] == "tmux" and row["pane"] in panes \
                     and not panes[row["pane"]]["dead"] and (panes[row["pane"]]["session"] != COMMAND_SESSION or on_loan == row["pane"]):
                 center.loan.lend(row["pane"])
@@ -1374,6 +1415,8 @@ def main(argv: list[str]) -> int:
         return cmd_stage()
     if cmd == "back" and len(argv) == 3 and argv[1] == "-c":
         return cmd_back(argv[2])
+    if cmd == "new" and len(argv) == 5 and argv[1] == "-c":
+        return cmd_new(argv[2], argv[3], argv[4], cfg)
     try:
         if cmd == "snapshot" and argv[1:] == ["--json"]:
             print(json.dumps(Center(cfg).tick(), ensure_ascii=False, indent=1))
@@ -1384,7 +1427,7 @@ def main(argv: list[str]) -> int:
             return 0
     except RuntimeError as e:
         die(str(e))
-    print("usage: agent-center [run|open|ensure|back -c <client>|relayout <window>|stage|status-line|--version|snapshot --json|jump <id>]", file=sys.stderr)
+    print("usage: agent-center [run|open|ensure|back -c <client>|new -c <client> <h|v|window> <path>|relayout <window>|stage|status-line|--version|snapshot --json|jump <id>]", file=sys.stderr)
     return 2
 
 

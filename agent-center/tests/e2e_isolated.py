@@ -8,6 +8,7 @@ import fcntl
 import json
 import os
 import pty
+import re
 import signal
 import struct
 import subprocess
@@ -67,7 +68,7 @@ class E2E(unittest.TestCase):
         (cls.cfgdir / "sessions").mkdir(parents=True)
         # the isolated server: base-index 1 like the real one, a fixed size, no user config
         conf = cls.tmp / "tmux.conf"  # stands in for -f /dev/null: only the options the real server has that matter here
-        conf.write_text("set -g exit-empty off\nset -g base-index 1\nset -g pane-base-index 1\nset -g default-size 200x50\n")
+        conf.write_text("set -g exit-empty off\nset -g base-index 1\nset -g pane-base-index 1\nset -g default-size 200x50\nset -g focus-events on\n")
         subprocess.run(["tmux", "-L", SOCK, "-f", str(conf), "start-server"], env=cls.env, check=True)
         tmux("set-environment", "-g", "AGENT_CENTER_TMUX_SOCKET", SOCK)
         for k in ("AGENT_CENTER_STATE", "AGENT_CENTER_CONFIG", "SESSION_STATE_PROC_MATCH", "CLAUDE_CONFIG_DIR"):
@@ -414,6 +415,86 @@ class E2E(unittest.TestCase):
         self.view_home()
         wait_for(lambda: self.loan() is None and self.home_panes() == before, what="returned again")
 
+    def test_13b_losing_terminal_focus_keeps_the_loan(self):
+        self.view_command()
+        wait_for(lambda: self.loan(), what="a loan")
+        agent = self.loan()["agent"]
+        self.assertEqual(tmux("show", "-gv", "focus-events").strip(), "on")
+        os.write(self.client[1], b"\x1b[O")  # terminal focus-out, as iTerm sends when another macOS app takes focus
+        wait_for(lambda: "focused" not in tmux("list-clients", "-F", "#{client_flags}"), what="client unfocused")
+        time.sleep(3)  # several ticks (refresh_seconds 0.5)
+        self.assertIn(agent, self.command_panes())
+        self.assertEqual((self.loan() or {}).get("agent"), agent)
+        os.write(self.client[1], b"\x1b[I")  # focus back in
+
+    # ---- lend must not re-layout the agent's home window; ensure restores the split; `new` keeps panes out of `command`
+    def test_21_lend_and_give_back_keep_the_home_window_geometry(self):
+        w1 = self.sessions["bravo-work"]["window"]
+        self.view_home()
+        wait_for(lambda: self.loan() is None, what="loan returned")
+        # an earlier test made w1 a focus window (its count layout is re-applied on purpose): this one is a plain window
+        saved = tmux("display-message", "-p", "-t", w1, "#{@agent_center_layout}\t#{@agent_center_focus}").rstrip("\n").split("\t")
+        tmux("set-option", "-w", "-u", "-t", w1, "@agent_center_layout")
+        tmux("set-option", "-w", "-u", "-t", w1, "@agent_center_focus")
+        for opt, val in zip(("@agent_center_layout", "@agent_center_focus"), saved):
+            if val:
+                self.addCleanup(lambda o=opt, v=val: tmux("set-option", "-w", "-t", w1, o, v))
+        tmux("select-layout", "-t", w1, "even-vertical")  # panes stacked: a main-vertical 35% would be obvious
+        self.addCleanup(lambda: tmux("select-layout", "-t", w1, "tiled"))
+        # the geometry, not which pane id sits in a slot: the stage pane takes the lent pane's slot
+        layout = lambda: re.sub(r',"I":"%\d+"', "", tmux("display-message", "-p", "-t", w1, "#{window_layout}").strip())
+        before = layout()
+        self.view_command()
+        self.select_row("bravo-work")
+        wait_for(lambda: (self.loan() or {}).get("agent") == self.sessions["bravo-work"]["pane"], what="loan of bravo")
+        time.sleep(1.5)
+        self.assertEqual(layout(), before, "lend re-laid out the home window")
+        self.view_home()
+        wait_for(lambda: self.loan() is None, what="given back")
+        self.assertEqual(layout(), before, "give_back changed the home window")
+        self.view_command()
+
+    def test_22_ensure_restores_the_split_after_the_tui_is_respawned(self):
+        self.view_home()
+        wait_for(lambda: self.loan() is None, what="loan returned")
+        self.keys("q")
+        wait_for(lambda: "quit? y/n" in self.screen(), what="quit prompt")
+        self.keys("y")
+        wait_for(lambda: tmux("display-message", "-p", "-t", self.tui_pane(), "#{pane_dead}").strip() == "1", what="TUI dead")
+        tmux("resize-pane", "-t", self.tui_pane(), "-x", "119")
+        self.ac("ensure")
+        self.assert_split(COLS, what="after ensure")
+        wait_for(lambda: "WAITING ON YOU" in self.screen(), what="TUI back")
+
+    def test_23_new_keys_in_command_create_the_pane_outside_it(self):
+        lines = [l for l in (HERE.parent / "tmux.conf").read_text().splitlines()
+                 if l.startswith(("bind | ", "bind - ", "bind % ", "bind '\"' ", "bind c "))]
+        self.assertEqual(len(lines), 5)
+        conf = self.tmp / "keys.conf"
+        conf.write_text("\n".join(l.replace("agent-center new", f"{AC} new") for l in lines) + "\n")
+        tmux("source-file", str(conf))
+        known = {s["pane"] for s in self.sessions.values()}
+        extras = lambda: set(tmux("list-panes", "-s", "-t", "=home", "-F", "#{pane_id}").split()) - known
+        for case in ("tui", "loaned"):
+            for key in ("|", "-", "%", '"', "c"):
+                with self.subTest(case=case, key=key):
+                    self.view_home()
+                    wait_for(lambda: self.loan() is None, what="loan returned")
+                    self.view_command()
+                    wait_for(lambda: self.loan(), what="a loan")
+                    tmux("select-pane", "-t", self.tui_pane() if case == "tui" else self.loan()["agent"])
+                    os.write(self.client[1], b"\x02" + key.encode())
+                    wait_for(extras, what="a new pane outside command")
+                    wait_for(lambda: self.loan() is None, what="no loan.json")
+                    self.assertEqual(self.client_session(), "home")
+                    self.assertEqual(len(self.command_panes()), 2, self.command_panes())
+                    self.assertEqual(len(tmux("list-windows", "-t", "=command", "-F", "#{window_id}").split()), 1)
+                    self.assertEqual(self.home_panes_known(known), sorted(known))
+                    for pane in extras():
+                        tmux("kill-pane", "-t", pane)
+
+    def home_panes_known(self, known):
+        return sorted(set(tmux("list-panes", "-s", "-t", "=home", "-F", "#{pane_id}").split()) & known)
 
     # ---- adaptive layouts: windows of our own in `home`, relaid with `agent-center relayout <window_id>`
     def mkwin(self, n, height=None):

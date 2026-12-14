@@ -1169,15 +1169,19 @@ class TestTuiDetection(unittest.TestCase):
 
 class TestViewedAndBack(Patched):
     def test_command_viewed(self):
-        self.patch_tmux({"list-clients": "home\tattached,focused\ncommand\tattached\n"})
-        self.assertTrue(ac.command_viewed(False))  # focus-events off: the session is enough
-        self.assertFalse(ac.command_viewed(True))  # on: the client on command is not focused
-        self.patch_tmux({"list-clients": "command\tattached,focused\n"})
-        self.assertTrue(ac.command_viewed(True))
-        self.patch_tmux({"list-clients": "home\tattached,focused\n"})
-        self.assertFalse(ac.command_viewed(False))
-        self.patch_tmux({"list-clients": ""})
-        self.assertFalse(ac.command_viewed(False))
+        import unittest.mock as mock
+        with mock.patch.object(ac, "tui_pane_id", lambda: "%T"):
+            def viewed(clients, home="@home"):
+                self.patch_tmux({"display-message": "@cmd\n", "list-clients": clients})
+                return ac.command_viewed(home)
+            self.assertTrue(viewed("command\t@cmd\n"))  # attached, unfocused: still viewed
+            self.assertTrue(viewed("other\t@x\ncommand\t@cmd\n"))
+            self.assertFalse(viewed(""))  # no client at all
+            self.assertFalse(viewed("other\t@x\n"))  # nobody on command
+            self.assertFalse(viewed("command\t@other\n"))  # on command but not showing the command window
+            self.assertFalse(viewed("command\t@cmd\nother\t@home\n"))  # another client shows the agent's home window
+            self.assertTrue(viewed("command\t@cmd\nother\t@x\n"))
+            self.assertTrue(viewed("command\t@cmd\n", home=None))
 
     def test_back_uses_the_previous_session_first(self):
         fake = self.patch_tmux({"list-clients": "c1\thome\n"})
@@ -1402,9 +1406,9 @@ class TestRound4(FakeServer):
 
     def test_lend_and_give_back_re_assert_the_list_width_of_the_command_window(self):
         self.loan.lend("%A")
-        self.assertEqual(self.cmd_relaid, ["%S"])  # the stage pane's window is the command window
+        self.assertEqual(self.cmd_relaid, ["%A"])  # the agent pane is now in the command window (the stage is in its home)
         self.loan.give_back()
-        self.assertEqual(self.cmd_relaid, ["%S", "%S"])  # and the stage pane is back there
+        self.assertEqual(self.cmd_relaid, ["%A", "%S"])  # and the stage pane is back there
 
     def test_a_failing_relayout_after_the_swap_back_is_reported_not_hidden(self):
         import unittest.mock as mock
