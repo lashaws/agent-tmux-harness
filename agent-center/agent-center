@@ -458,13 +458,20 @@ def server_id() -> str:
     return tmux("display-message", "-p", "#{pid}:#{start_time}").strip()
 
 
-def command_viewed(focus_events: bool) -> bool:
-    """Is some client on session `command` (and, when tmux reports focus, focused)?"""
-    for line in tmux("list-clients", "-F", "#{client_session}\t#{client_flags}").splitlines():
-        sess, _, flags = line.partition("\t")
-        if sess == COMMAND_SESSION and (not focus_events or "focused" in flags.split(",")):
-            return True
-    return False
+def command_viewed(home_window: str | None) -> bool:
+    """Should the loan stand? True when some client on session `command` is showing the command window (the one holding
+    the TUI), focused or not: switching to another macOS app clears tmux's `focused` flag but the stage must not blank.
+    False when no client is there, or when a client NOT on `command` is showing `home_window` (the lent agent's own
+    window), so a second terminal looking at that agent still sees its real pane."""
+    command_win = tmux("display-message", "-p", "-t", tui_pane_id(), "#{window_id}").strip()
+    on_command = False
+    for line in tmux("list-clients", "-F", "#{client_session}\t#{window_id}").splitlines():
+        sess, _, win = line.partition("\t")
+        if sess == COMMAND_SESSION:
+            on_command = on_command or win == command_win
+        elif home_window and win == home_window:
+            return False
+    return on_command
 
 
 def relayout_command_window(list_width: str, target: str | None = None) -> None:
@@ -1208,8 +1215,9 @@ def tui(stdscr, cfg: dict) -> None:
     footer_help = " ↑↓ move  ⏎ jump  → type into the loaned pane  tab next lane  r refresh  q quit"
 
     def sync_loan():
-        """Settle the loan: lend the selected live tmux pane, but only while a client is looking at `command`; otherwise
-        give it back (the agent's own window must hold its real pane whenever Lashaw is there)."""
+        """Settle the loan: lend the selected live tmux pane while a client is attached to `command` showing the command
+        window (focused or not); otherwise give it back: no client there, or a client is showing the agent's own window
+        (the home window: the loan's `home_window` while lent, else the pane's window)."""
         nonlocal synced, loan_dirty
         synced, loan_dirty = view.sel_id, False
         row = view.selected()
@@ -1217,7 +1225,10 @@ def tui(stdscr, cfg: dict) -> None:
             panes = center.list_panes()
             center.panes = panes
             on_loan = (center.loan.read() or {}).get("agent")
-            viewed = command_viewed(center.focus_on())
+            home = None
+            if row and not row.get("header") and row["kind"] == "tmux" and row["pane"] in panes:
+                home = (center.loan.read() or {})["home_window"] if on_loan == row["pane"] else panes[row["pane"]]["window"]
+            viewed = command_viewed(home)
             if viewed and row and not row.get("header") and row["kind"] == "tmux" and row["pane"] in panes \
                     and not panes[row["pane"]]["dead"] and (panes[row["pane"]]["session"] != COMMAND_SESSION or on_loan == row["pane"]):
                 center.loan.lend(row["pane"])

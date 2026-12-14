@@ -1169,15 +1169,19 @@ class TestTuiDetection(unittest.TestCase):
 
 class TestViewedAndBack(Patched):
     def test_command_viewed(self):
-        self.patch_tmux({"list-clients": "home\tattached,focused\ncommand\tattached\n"})
-        self.assertTrue(ac.command_viewed(False))  # focus-events off: the session is enough
-        self.assertFalse(ac.command_viewed(True))  # on: the client on command is not focused
-        self.patch_tmux({"list-clients": "command\tattached,focused\n"})
-        self.assertTrue(ac.command_viewed(True))
-        self.patch_tmux({"list-clients": "home\tattached,focused\n"})
-        self.assertFalse(ac.command_viewed(False))
-        self.patch_tmux({"list-clients": ""})
-        self.assertFalse(ac.command_viewed(False))
+        import unittest.mock as mock
+        with mock.patch.object(ac, "tui_pane_id", lambda: "%T"):
+            def viewed(clients, home="@home"):
+                self.patch_tmux({"display-message": "@cmd\n", "list-clients": clients})
+                return ac.command_viewed(home)
+            self.assertTrue(viewed("command\t@cmd\n"))  # attached, unfocused: still viewed
+            self.assertTrue(viewed("other\t@x\ncommand\t@cmd\n"))
+            self.assertFalse(viewed(""))  # no client at all
+            self.assertFalse(viewed("other\t@x\n"))  # nobody on command
+            self.assertFalse(viewed("command\t@other\n"))  # on command but not showing the command window
+            self.assertFalse(viewed("command\t@cmd\nother\t@home\n"))  # another client shows the agent's home window
+            self.assertTrue(viewed("command\t@cmd\nother\t@x\n"))
+            self.assertTrue(viewed("command\t@cmd\n", home=None))
 
     def test_back_uses_the_previous_session_first(self):
         fake = self.patch_tmux({"list-clients": "c1\thome\n"})

@@ -67,7 +67,7 @@ class E2E(unittest.TestCase):
         (cls.cfgdir / "sessions").mkdir(parents=True)
         # the isolated server: base-index 1 like the real one, a fixed size, no user config
         conf = cls.tmp / "tmux.conf"  # stands in for -f /dev/null: only the options the real server has that matter here
-        conf.write_text("set -g exit-empty off\nset -g base-index 1\nset -g pane-base-index 1\nset -g default-size 200x50\n")
+        conf.write_text("set -g exit-empty off\nset -g base-index 1\nset -g pane-base-index 1\nset -g default-size 200x50\nset -g focus-events on\n")
         subprocess.run(["tmux", "-L", SOCK, "-f", str(conf), "start-server"], env=cls.env, check=True)
         tmux("set-environment", "-g", "AGENT_CENTER_TMUX_SOCKET", SOCK)
         for k in ("AGENT_CENTER_STATE", "AGENT_CENTER_CONFIG", "SESSION_STATE_PROC_MATCH", "CLAUDE_CONFIG_DIR"):
@@ -414,6 +414,17 @@ class E2E(unittest.TestCase):
         self.view_home()
         wait_for(lambda: self.loan() is None and self.home_panes() == before, what="returned again")
 
+    def test_13b_losing_terminal_focus_keeps_the_loan(self):
+        self.view_command()
+        wait_for(lambda: self.loan(), what="a loan")
+        agent = self.loan()["agent"]
+        self.assertEqual(tmux("show", "-gv", "focus-events").strip(), "on")
+        os.write(self.client[1], b"\x1b[O")  # terminal focus-out, as iTerm sends when another macOS app takes focus
+        wait_for(lambda: "focused" not in tmux("list-clients", "-F", "#{client_flags}"), what="client unfocused")
+        time.sleep(3)  # several ticks (refresh_seconds 0.5)
+        self.assertIn(agent, self.command_panes())
+        self.assertEqual((self.loan() or {}).get("agent"), agent)
+        os.write(self.client[1], b"\x1b[I")  # focus back in
 
     # ---- adaptive layouts: windows of our own in `home`, relaid with `agent-center relayout <window_id>`
     def mkwin(self, n, height=None):
