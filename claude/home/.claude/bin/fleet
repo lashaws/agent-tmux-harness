@@ -1,25 +1,54 @@
 #!/usr/bin/env python3
 """Run a fleet of Claude sessions as tmux panes from a manifest; push-based, no polling.
 
-  fleet launch  <manifest> [--dry-run]       open every pending step whose blockers are all
-                                             released and that passes the launch checks (below)
+  fleet launch  <manifest> [--dry-run] [--legacy-ok] [--no-rules]
+                                             lint the manifest first (refuse on failure unless
+                                             --legacy-ok), then open every pending step whose
+                                             blockers are all merged/released and that passes the
+                                             launch checks (below). --dry-run also prints the last
+                                             15 lines of the first composed prompt.
+  fleet merged  <manifest> <name> <pr>...    verify each PR is MERGED, mark the step `merged` (this
+                                             unblocks its dependents), keep its pane and worktree,
+                                             record the PRs, then launch whatever is now unblocked
+  fleet lint    <manifest>                   exit 1 on a blocked_by edge without a why, an unknown
+                                             step or a cycle; prints the critical path (the longest
+                                             chain of blocked_by edges: what serializes)
   fleet release <manifest> <name> <pr>... [--no-pr]
                                              verify each PR is MERGED, refuse if the session waits
                                              on Lashaw (👤), kill its pane, git-tidy, mark released,
-                                             then launch whatever is now unblocked
+                                             then launch whatever is now unblocked (works on a
+                                             step already marked merged)
   fleet status  <manifest>                   table of steps, with why each ready step is held, and
                                              the deferred relaunch time if one is set
-  fleet mark    <manifest> <name> <state>    manual override (pending|running|done|released)
+  fleet mark    <manifest> <name> <state>    manual override (pending|running|done|merged|released|failed)
+  fleet watch   <manifest> [--interval 300] [--once] [--dry-run] [--resume-dead]
+                                             foreground loop (start it in the background): every round, read
+                                             each running/merged step's pane and classify it working / idle /
+                                             waiting (👤) / dead / stuck. Idle for gates.idle_nudge_min (10)
+                                             minutes -> type one nudge into the pane (once per idle period; it
+                                             points at backlog.md). Dead or stuck -> ALERT line (dead: with the
+                                             `claude --resume` command; --resume-dead runs it and sends a /goal).
+                                             Waiting on Lashaw -> one NOTE. One summary line per round.
+                                             --dry-run prints what it would send and saves nothing.
+  fleet backlog   <manifest>                 open and claimed items of backlog.md beside the manifest
+                                             (`- [ ] B<n> ...` open, `- [~] B<n> (claimed by <step>) ...`, `- [x] ...` done)
+  fleet claim     <manifest> <item> <step>   mark an open item claimed by <step>
+  fleet done-item <manifest> <item>          mark an item done
 
 Manifest (manifest.json; prompts/ beside it):
   {"repo": "~/work/__WORK_REPO__", "window": "home:1", "max_running": 6,
-   "gates": {"usage_5h": 80, "usage_7d": 90, "max_waiting": 2, "load_per_cpu": 0.8, "min_free_gb": 2},
-   "steps": {"<name>": {"prompt": "prompts/<name>.txt", "blocked_by": ["<step>", ...],
+   "orchestrator": "<session name>", "gates": {"usage_5h": 80, "usage_7d": 90, "max_waiting": 2, "load_per_cpu": 0.8, "min_free_gb": 2, "idle_nudge_min": 10},
+   "steps": {"<name>": {"prompt": "prompts/<name>.txt",
+                        "blocked_by": [{"step": "<name>", "why": "<what code of theirs this needs>"}],
+                        "merge_after": [{"step": "<name>", "why": "<why its merge must come first>"}],
                         "touches": ["apps/web/**", "packages/db/*"]}}}
+A `blocked_by` entry may also be a bare step name (legacy; lint fails it, `launch --legacy-ok` allows it).
+`blocked_by` holds the step back until the blocker is merged or released. `merge_after` does not hold
+it: the step builds at once and its prompt says to queue its PRs only after those steps merged.
 `max_running` and `gates` are optional (defaults shown; max_running defaults to 8). An unknown key
 under `gates` is an error.
 
-Launch checks: a pending step with every blocker released opens only if all pass, evaluated in this
+Launch checks: a pending step with every blocker merged or released opens only if all pass, evaluated in this
 order; `held <name>: <reason>` names the first that fails.
   1 ceiling  running steps < max_running (hard cap)
   2 usage    5h used < gates.usage_5h and 7d used < gates.usage_7d for the account of the config
@@ -36,7 +65,14 @@ scheduled at the later blocking reset + 2 minutes (pid and time in the state fil
 "deferred"; it replaces any earlier one). That timer is the only wait; there is no polling.
 
 State: .fleet-state.json beside the manifest (step entries, plus "deferred"). A step's tmux pane, worktree and session name
-are all the step name. The prompt file's text is passed to claude unchanged.
+are all the step name. The prompt passed to claude is the prompt file's text, then ~/.claude/fleet-rules.md (rules
+for every fleet) and `rules.md` beside the manifest, each if it exists (both skipped by --no-rules), then, for a step with `merge_after`, the line "Queue your
+PRs only after these steps have merged: <list> (check with gh pr list --state merged)." The composed
+prompt is written to .fleet-prompts/<name>.txt beside the manifest. If the prompt file starts with /goal, the
+pane gets only a short /goal pointing at that file (.fleet-prompts/<name>.goal.txt; Claude Code caps a /goal at 4000
+characters; lint fails past 3800) and naming the manifest's `orchestrator` session (default:
+DEFAULT_ORCHESTRATOR). After opening a pane launch waits 60 s, reads it, and marks the step `failed` (shown in status, exit 1)
+if it shows "Goal condition is limited" or a line starting "Error".
 Panes tile in `window`; past 9 panes a step opens in a new window of the same tmux session.
 Any failure: exit 1, reason on stderr and in ~/.claude/logs/fleet.log, macOS notification.
 """
@@ -58,13 +94,22 @@ from zoneinfo import ZoneInfo
 
 CFG = Path.home() / ".claude-work"
 LOG = Path.home() / ".claude" / "logs" / "fleet.log"
+SHARED_RULES = Path.home() / ".claude" / "fleet-rules.md"  # rules every fleet's steps get
 GH_REPO = "__WORK_GH_ORG__/__WORK_REPO__"
-STATES = ("pending", "running", "done", "released")
+STATES = ("pending", "running", "done", "merged", "released", "failed")
+UNBLOCKS = ("merged", "released")
 MAX_PANES = 9
 DENVER = ZoneInfo("America/Denver")
 DEFAULT_MAX_RUNNING = 8
-DEFAULT_GATES = {"usage_5h": 80, "usage_7d": 90, "max_waiting": 2, "load_per_cpu": 0.8, "min_free_gb": 2}
+DEFAULT_GATES = {"usage_5h": 80, "usage_7d": 90, "max_waiting": 2, "load_per_cpu": 0.8, "min_free_gb": 2, "idle_nudge_min": 10}
+GOAL_LIMIT = 3800  # Claude Code caps a /goal condition at 4000 characters
+DEFAULT_ORCHESTRATOR = "__WORK_FLEET_ORCHESTRATOR__"
+LAUNCH_WAIT = 60  # seconds to watch a new pane for a start-up error
 DEFER_SLACK = 120  # seconds after the blocking reset
+SHELLS = ("zsh", "bash", "sh", "fish", "-zsh", "-bash")
+STUCK_MIN = 30  # a subagent row running this long is stuck
+RESUME_GAP = 1800  # seconds before --resume-dead resumes the same step again
+RESUME_WAIT = 25  # seconds for a resumed claude to reach its prompt before the /goal is typed
 
 
 class FleetError(Exception):
@@ -101,6 +146,92 @@ def relayout(window, check=True):
         subprocess.run(args, capture_output=True)
 
 
+def edges(step, key):
+    """[(step name, why or None)] of a step's `blocked_by` or `merge_after`; an entry is a bare name or {"step", "why"}."""
+    return [(e, None) if isinstance(e, str) else (e.get("step"), e.get("why")) for e in step.get(key, [])]
+
+
+def blockers(step):
+    return [n for n, _ in edges(step, "blocked_by")]
+
+
+def merge_after(step):
+    return [n for n, _ in edges(step, "merge_after")]
+
+
+def lint_problems(steps):
+    """Messages for edges without a why, unknown steps and cycles (empty when clean)."""
+    out = []
+    for name, st in steps.items():
+        for key in ("blocked_by", "merge_after"):
+            for b, why in edges(st, key):
+                if b not in steps:
+                    out.append(f"{name}: {key} names unknown step {b!r}")
+                elif not (why or "").strip():
+                    out.append(f"{name}: {key} edge to {b} has no why")
+    if out and any("unknown" in p for p in out):
+        return out  # the cycle walk below needs known steps
+    color = {}
+
+    def visit(n, stack):
+        if color.get(n) == 2:
+            return None
+        if color.get(n) == 1:
+            return stack[stack.index(n):] + [n]
+        color[n] = 1
+        for b in blockers(steps[n]):
+            cyc = visit(b, stack + [n])
+            if cyc:
+                return cyc
+        color[n] = 2
+        return None
+
+    for n in steps:
+        cyc = visit(n, [])
+        if cyc:
+            out.append("cycle in blocked_by: " + " -> ".join(cyc))
+            break
+    return out
+
+
+def critical_path(steps):
+    """The longest chain of blocked_by edges, blocker first. Needs a manifest without cycles or unknown steps."""
+    memo = {}
+
+    def chain(n):
+        if n not in memo:
+            best = []
+            for b in blockers(steps[n]):
+                c = chain(b)
+                if len(c) > len(best):
+                    best = c
+            memo[n] = best + [n]
+        return memo[n]
+
+    best = []
+    for n in steps:
+        if len(chain(n)) > len(best):
+            best = chain(n)
+    return best
+
+
+def lint(path):
+    """Lint the manifest file; returns the critical path, raises FleetError listing every problem."""
+    man = json.loads(Path(path).read_text())
+    steps = man.get("steps", {})
+    problems = lint_problems(steps)
+    pdir = Path(path).resolve().parent
+    for name, st in steps.items():
+        pf = pdir / st.get("prompt", "")
+        if pf.is_file() and pf.read_text().startswith("/goal"):
+            g = short_goal(name, pdir / ".fleet-prompts" / f"{name}.txt", man)
+            if len(g) > GOAL_LIMIT:
+                problems.append(f"{name}: short goal is {len(g)} characters (limit {GOAL_LIMIT})")
+    if problems:
+        raise FleetError("lint failed:\n  " + "\n  ".join(problems))
+    return critical_path(steps)
+
+
 def load_manifest(path):
     path = Path(path).resolve()
     m = json.loads(path.read_text())
@@ -116,9 +247,12 @@ def load_manifest(path):
             raise FleetError(f"{path}: unknown key '{k}' under gates (known: {', '.join(DEFAULT_GATES)})")
     m["gates"] = {**DEFAULT_GATES, **gates}
     for name, step in m["steps"].items():
-        for b in step.get("blocked_by", []):
+        for b in blockers(step):
             if b not in m["steps"]:
                 raise FleetError(f"step {name} is blocked by unknown step {b}")
+        for b in merge_after(step):
+            if b not in m["steps"]:
+                raise FleetError(f"step {name} must merge after unknown step {b}")
     m["_dir"] = path.parent
     m["_path"] = path
     m["_repo"] = Path(m["repo"]).expanduser()
@@ -142,7 +276,7 @@ def save_state(m, s):
 
 
 def outstanding(m, s, name):
-    return [b for b in m["steps"][name].get("blocked_by", []) if s[b]["state"] != "released"]
+    return [b for b in blockers(m["steps"][name]) if s[b]["state"] not in UNBLOCKS]
 
 
 def running_names(m, s):
@@ -311,12 +445,12 @@ def ps_field(pid, field):
     return r.stdout.strip() if r.returncode == 0 else None
 
 
-def spawn_deferred(m, at):
+def spawn_deferred(m, at, legacy_ok=False):
     """Start the detached timer; returns the record that identifies exactly this process."""
     delay = max(0, int(at - time.time()))
     me = shlex.quote(str(Path(__file__).resolve()))
     manifest = shlex.quote(str(m["_path"]))
-    script = f"sleep {delay}; exec {me} launch {manifest}"
+    script = f"sleep {delay}; exec {me} launch {manifest}" + (" --legacy-ok" if legacy_ok else "")
     with LOG.open("a") as logf:
         p = subprocess.Popen(["sh", "-c", script], start_new_session=True,
                              stdin=subprocess.DEVNULL, stdout=logf, stderr=logf)
@@ -341,11 +475,11 @@ def kill_if_ours(old):
     return False
 
 
-def schedule_deferred(m, s, at):
+def schedule_deferred(m, s, at, legacy_ok=False):
     old = s.get("deferred")
     if old and old["pid"] != os.getpid() and kill_if_ours(old):
         log(f"cancelled earlier deferred launch (pid {old['pid']})")
-    rec = spawn_deferred(m, at)
+    rec = spawn_deferred(m, at, True) if legacy_ok else spawn_deferred(m, at)
     s["deferred"] = {**rec, "at": int(at)}
     save_state(m, s)
     log(f"deferred launch scheduled for {fmt_denver(at)} (pid {rec['pid']})")
@@ -371,8 +505,48 @@ def open_pane(m, name, prompt_file):
     return pane
 
 
-def launch(m, s, dry=False):
+def short_goal(name, composed, m):
+    """The one-line /goal that points at the composed brief (the pane's first prompt)."""
+    orch = m.get("orchestrator", DEFAULT_ORCHESTRATOR)
+    return (f"/goal Finish fleet step {name} exactly as briefed in {Path(composed).resolve()}. Read that whole file first; "
+            f"it is your full brief and standing rules. Report to the session '{orch}' with merged/prod/crossapp/done messages as it says.")
+
+
+def pane_prompt_file(m, name, text, composed):
+    """The file the pane's claude reads: a short /goal for a /goal prompt, else the composed file itself."""
+    if not text.startswith("/goal"):
+        return composed
+    goal = composed.with_name(f"{name}.goal.txt")
+    goal.write_text(short_goal(name, composed, m))
+    return goal
+
+
+def check_pane(pane, wait=time.sleep):
+    """Wait, then read the pane; the first start-up error line, or None."""
+    wait(LAUNCH_WAIT)
+    out = run(["tmux", "capture-pane", "-p", "-t", pane])
+    for line in out.splitlines():
+        if "Goal condition is limited" in line or line.startswith("Error"):
+            return line.strip()
+    return None
+
+
+def compose_prompt(m, name, rules=True):
+    """The prompt file's text, then the shared fleet rules and rules.md beside the manifest (each if any and wanted),
+    then the merge_after line. The fleet's own rules.md comes last so it can narrow a shared rule."""
+    text = (m["_dir"] / m["steps"][name]["prompt"]).read_text()
+    for rules_file in (SHARED_RULES, m["_dir"] / "rules.md"):
+        if rules and rules_file.exists():  # a missing rules file is a deliberate choice, not an error
+            text = text.rstrip("\n") + "\n\n" + rules_file.read_text().rstrip("\n") + "\n"
+    after = merge_after(m["steps"][name])
+    if after:
+        text = text.rstrip("\n") + f"\n\nQueue your PRs only after these steps have merged: {', '.join(after)} (check with gh pr list --state merged).\n"
+    return text
+
+
+def launch(m, s, dry=False, legacy_ok=False, rules=True, wait=time.sleep):
     opened = []
+    failed = []
     if s.get("deferred", {}).get("pid") == os.getpid():  # this is the deferred launch itself (exec keeps the pid)
         s.pop("deferred")
         if not dry:
@@ -382,12 +556,26 @@ def launch(m, s, dry=False):
         prompt_file = m["_dir"] / m["steps"][name]["prompt"]
         if not prompt_file.exists():
             raise FleetError(f"missing prompt {prompt_file}")
+        text = compose_prompt(m, name, rules)
         if dry:
             log(f"[dry-run] would open {name} ({prompt_file})")
+            if not opened:
+                print(f"[dry-run] last 15 lines of the composed prompt for {name}:")
+                print("\n".join(text.splitlines()[-15:]))
         else:
-            s[name].update(state="running", pane=open_pane(m, name, prompt_file), started=now())
+            composed = m["_dir"] / ".fleet-prompts" / f"{name}.txt"
+            composed.parent.mkdir(exist_ok=True)
+            composed.write_text(text)
+            pane_file = pane_prompt_file(m, name, text, composed)
+            s[name].update(state="running", pane=open_pane(m, name, pane_file), started=now())
             save_state(m, s)  # per pane, so a later failure keeps what already opened
             log(f"opened {name} in {s[name]['pane']}")
+            err = check_pane(s[name]["pane"], wait)
+            if err:
+                s[name].update(state="failed", reason=err)
+                save_state(m, s)
+                log(f"FAILED {name}: {err}")
+                failed.append(name)
         opened.append(name)
     for name, reason, _ in held:
         log(f"held {name}: {reason}")
@@ -396,9 +584,11 @@ def launch(m, s, dry=False):
         if dry:
             log(f"[dry-run] would schedule a relaunch for {fmt_denver(at)}")
         else:
-            schedule_deferred(m, s, at)
+            schedule_deferred(m, s, at, legacy_ok)
     if not opened and not held:
         log("[dry-run] nothing to open" if dry else "nothing to open")
+    if failed:
+        raise FleetError("pane start-up failed: " + "; ".join(f"{n}: {s[n]['reason']}" for n in failed))
     return opened
 
 
@@ -435,6 +625,21 @@ def verify_merged(prs):
             raise FleetError(f"PR #{n} is {d.get('state')}, not MERGED; nothing changed")
 
 
+def merged(m, s, name, prs):
+    """Mark the step merged once every PR is MERGED: dependents unblock; its pane and worktree stay."""
+    if name not in m["steps"]:
+        raise FleetError(f"unknown step {name}")
+    if not prs:
+        raise FleetError("merged needs at least one PR number")
+    if s[name]["state"] == "released":
+        raise FleetError(f"{name} is already released; nothing changed")
+    verify_merged(prs)
+    s[name].update(state="merged", prs=sorted(set(s[name]["prs"]) | set(prs)))
+    save_state(m, s)
+    log(f"merged {name} (PRs: {prs}); pane kept")
+    return launch(m, s)
+
+
 def release(m, s, name, prs, no_pr=False):
     if name not in m["steps"]:
         raise FleetError(f"unknown step {name}")
@@ -461,28 +666,246 @@ def release(m, s, name, prs, no_pr=False):
 
 def status(m, s):
     held = {n: r for n, r, _ in evaluate(m, s)[1]}
-    rows = [("step", "state", "blocked by", "held", "pane", "PRs")]
+    rows = [("step", "state", "blocked by", "merge after", "held", "pane", "PRs")]
     for n in m["steps"]:
         v = s[n]
-        rows.append((n, v["state"], ",".join(outstanding(m, s, n)) or "-", held.get(n, "-"), v["pane"] or "-",
+        rows.append((n, v["state"], ",".join(outstanding(m, s, n)) or "-", ",".join(merge_after(m["steps"][n])) or "-",
+                     held.get(n, "-") if v["state"] != "failed" else "FAILED: " + v.get("reason", "?"), v["pane"] or "-",
                      ",".join(f"#{p}" for p in v["prs"]) or "-"))
-    w = [max(len(r[i]) for r in rows) for i in range(6)]
+    w = [max(len(r[i]) for r in rows) for i in range(7)]
     for r in rows:
         print("  ".join(c.ljust(w[i]) for i, c in enumerate(r)).rstrip())
     if s.get("deferred"):
         print(f"deferred relaunch: {fmt_denver(s['deferred']['at'])} (pid {s['deferred']['pid']})")
 
 
+# ---- watch: classify panes, nudge idle ones, alert on dead and stuck ones ----
+
+SUBAGENT_ROW = re.compile(r"^\s*[◯◐◑○●]\s.*?\s((?:\d+h\s+)?\d+m(?:\s+\d+s)?)\s*$")
+
+
+def duration_min(text):
+    """Minutes in '13h 15m 7s' / '45m 3s'."""
+    h = re.search(r"(\d+)h", text)
+    return (int(h.group(1)) * 60 if h else 0) + int(re.search(r"(\d+)m", text).group(1))
+
+
+def classify_pane(text, command):
+    """(class, detail) of a pane: dead, stuck, waiting, working or idle. Checked in that order.
+
+    Only the last few non-empty lines count as the status area; a subagent row counts anywhere on screen,
+    and only if its time is STUCK_MIN or more. A finished-turn line ("✻ Cogitated for 13h 47m") is not a row."""
+    if command in SHELLS or "Resume this session with" in text:
+        return "dead", "pane is a shell" if command in SHELLS else "claude exited"
+    lines = [l for l in text.splitlines() if l.strip()]
+    for l in lines:
+        m = SUBAGENT_ROW.match(l)
+        if m and duration_min(m.group(1)) >= STUCK_MIN:
+            return "stuck", l.strip()
+    tail = "\n".join(lines[-8:])
+    if "👤" in tail:
+        return "waiting", ""
+    if "working" in tail or "esc to interrupt" in tail:
+        return "working", ""
+    return "idle", ""
+
+
+def tmux_panes():
+    """{pane id: current command} for every tmux pane."""
+    out = {}
+    for line in run(["tmux", "list-panes", "-a", "-F", "#{pane_id} #{pane_current_command}"]).splitlines():
+        pid, _, cmd = line.partition(" ")
+        out[pid] = cmd
+    return out
+
+
+def newest_session_id(name):
+    """Session id of the newest jsonl of a step's worktree project, or None."""
+    files = list((CFG / "projects").glob(f"*worktrees-{name}/*.jsonl"))
+    return max(files, key=lambda f: f.stat().st_mtime).stem if files else None
+
+
+def resume_command(m, name):
+    sid = newest_session_id(name)
+    if not sid:
+        return None
+    wt = m["_repo"] / ".claude" / "worktrees" / name
+    return f"cd {shlex.quote(str(wt))} && CLAUDE_CONFIG_DIR=$HOME/.claude-work claude --resume {sid} -n {name}"
+
+
+def brief_file(m, name):
+    for p in (m["_dir"] / ".fleet-prompts" / f"{name}.txt", m["_dir"] / m["steps"][name]["prompt"]):
+        if p.is_file():
+            return p
+    raise FleetError(f"no brief for {name}: neither .fleet-prompts/{name}.txt nor {m['steps'][name]['prompt']} exists")
+
+
+def nudge_text(m, name, idle_min):
+    return (f"Fleet watch: you've been idle {idle_min} min. If your step still has work, continue it. "
+            f"If you're waiting on a merge, deploy, walk turn or review, take the next unclaimed item in "
+            f"{m['_dir'] / 'backlog.md'} and tell the orchestrator `claim <item> {name}`. "
+            f"If you have nothing left, send `free {name}` to the orchestrator.")
+
+
+def send(pane, text, dry):
+    if dry:
+        print(f"[dry-run] would type into {pane}: {text}")
+        return
+    run(["tmux", "send-keys", "-l", "-t", pane, text])
+    run(["tmux", "send-keys", "-t", pane, "Enter"])
+
+
+def watch_round(m, s, dry=False, resume_dead=False, wait=time.sleep, clock=time.time):
+    """One pass over every running/merged step with a pane. Mutates s[name]["watch"]; prints ALERT/NOTE lines
+    and one summary line; returns the {class: [steps]} counts."""
+    t = clock()
+    nudge_after = m["gates"]["idle_nudge_min"] * 60
+    panes = tmux_panes()
+    counts = {}
+    for name in m["steps"]:
+        v = s[name]
+        if v["state"] not in ("running", "merged") or not v.get("pane"):
+            continue
+        w = v.setdefault("watch", {"last_working": None, "idle_since": None, "nudged": None, "noted_waiting": False, "resumed": None})
+        pane = v["pane"]
+        if pane not in panes:
+            cls, detail = "dead", "pane is gone"
+        else:
+            cls, detail = classify_pane(run(["tmux", "capture-pane", "-p", "-t", pane]), panes[pane])
+        counts.setdefault(cls, []).append(name)
+        if cls == "working":
+            w.update(last_working=t, idle_since=None, nudged=None)
+        if cls != "waiting":
+            w["noted_waiting"] = False
+        if cls == "idle":
+            if w["idle_since"] is None:
+                w["idle_since"] = w["last_working"] or t
+            idle = t - w["idle_since"]
+            if idle >= nudge_after and not w["nudged"]:
+                send(pane, nudge_text(m, name, int(idle // 60)), dry)
+                w["nudged"] = t
+                print(f"NUDGE {name}: idle {int(idle // 60)} min")
+        elif cls == "waiting":
+            if not w["noted_waiting"]:
+                print(f"NOTE {name}: waiting on Lashaw (👤)")
+                w["noted_waiting"] = True
+        elif cls == "stuck":
+            print(f"ALERT {name}: stuck subagent: {detail}")
+        elif cls == "dead":
+            cmd = resume_command(m, name)
+            print(f"ALERT {name}: dead ({detail}); " + (f"resume: {cmd}" if cmd else "no session transcript found to resume"))
+            if resume_dead and pane in panes and cmd and not (w["resumed"] and t - w["resumed"] < RESUME_GAP):
+                goal = (f"/goal Fleet watch resumed you after your session died. First re-check git state (git status, "
+                        f"git log, open PRs for your branch), then finish fleet step {name} as briefed in {brief_file(m, name)}.")
+                assert len(goal) < 600
+                send(pane, cmd, dry)
+                if not dry:
+                    wait(RESUME_WAIT)
+                send(pane, goal, dry)
+                w["resumed"] = t
+                print(f"RESUMED {name}")
+    load = os.getloadavg()[0] / (os.cpu_count() or 1)
+    classes = ("working", "idle", "waiting", "dead", "stuck")
+    print(f"{datetime.fromtimestamp(t, DENVER).strftime('%-I:%M %p %Z')} watch: "
+          + " ".join(f"{c}={len(counts.get(c, []))}" for c in classes) + f" load {load:.2f}/CPU", flush=True)
+    return counts
+
+
+def watch(m, interval, once=False, dry=False, resume_dead=False):
+    while True:
+        s = load_state(m)
+        watch_round(m, s, dry=dry, resume_dead=resume_dead)
+        if not dry:
+            save_state(m, s)
+        if once:
+            return
+        time.sleep(interval)
+
+
+# ---- backlog: backlog.md beside the manifest ----
+
+BACKLOG_LINE = re.compile(r"^- \[([ ~x])\] (B\d+)\b(.*)$")
+
+
+def backlog_path(m):
+    p = m["_dir"] / "backlog.md"
+    if not p.is_file():
+        raise FleetError(f"no backlog: {p} does not exist")
+    return p
+
+
+def backlog_items(m):
+    """[(mark, item, rest of line)] in file order."""
+    found = (BACKLOG_LINE.match(l) for l in backlog_path(m).read_text().splitlines())
+    return [g.groups() for g in found if g]
+
+
+def backlog_set(m, item, mark, claimed_by=None):
+    """Rewrite one item's line: mark ' ' -> '~' (claim) or any -> 'x' (done)."""
+    p = backlog_path(m)
+    lines = p.read_text().split("\n")
+    for i, l in enumerate(lines):
+        g = BACKLOG_LINE.match(l)
+        if g and g.group(2) == item:
+            if mark == "~":
+                if g.group(1) != " ":
+                    raise FleetError(f"{item} is not open: {l.strip()}")
+                lines[i] = f"- [~] {item} (claimed by {claimed_by}){g.group(3)}"
+            else:
+                lines[i] = f"- [x] {item}{g.group(3)}"
+            p.write_text("\n".join(lines))
+            return lines[i]
+    raise FleetError(f"{item} not found in {p}")
+
+
+def backlog(m):
+    for mark, item, rest in backlog_items(m):
+        if mark != "x":
+            print(f"{'claimed' if mark == '~' else 'open   '}  {item}{rest}")
+
+
 def main(argv):
+    argv = list(argv)
+    interval = 300
+    if "--interval" in argv:
+        i = argv.index("--interval")
+        if i + 1 >= len(argv) or not argv[i + 1].isdigit() or int(argv[i + 1]) < 1:
+            raise FleetError("usage: --interval <seconds>")
+        interval = int(argv[i + 1])
+        del argv[i:i + 2]
     flags = {a for a in argv if a.startswith("--")}
     args = [a for a in argv if not a.startswith("--")]
     cmd = args[0] if args else ""
-    if cmd not in ("launch", "release", "status", "mark") or len(args) < 2:
+    if cmd not in ("launch", "release", "merged", "lint", "status", "mark", "watch", "backlog", "claim", "done-item") or len(args) < 2:
         raise FleetError(__doc__.split("\n\n")[0] + "\n(see the file header)")
+    if cmd == "lint":
+        path = lint(args[1])
+        print("lint ok; critical path (" + str(len(path)) + " steps): " + " -> ".join(path))
+        return
+    if cmd == "launch" and "--legacy-ok" not in flags:
+        lint(args[1])
     m = load_manifest(args[1])
     s = load_state(m)
     if cmd == "launch":
-        launch(m, s, dry="--dry-run" in flags)
+        launch(m, s, dry="--dry-run" in flags, legacy_ok="--legacy-ok" in flags, rules="--no-rules" not in flags)
+        if "--dry-run" not in flags and subprocess.run(["pgrep", "-f", f"fleet watch {args[1]}"], capture_output=True).returncode == 1:
+            print(f"reminder: no `fleet watch {args[1]}` is running; start it in the background so idle and stalled sessions are caught")
+    elif cmd == "watch":
+        watch(m, interval, once="--once" in flags, dry="--dry-run" in flags, resume_dead="--resume-dead" in flags)
+    elif cmd == "backlog":
+        backlog(m)
+    elif cmd == "claim":
+        if len(args) != 4 or args[3] not in m["steps"]:
+            raise FleetError("usage: fleet claim <manifest> <item> <step>  (step must be in the manifest)")
+        log(f"claimed: {backlog_set(m, args[2], '~', args[3])}")
+    elif cmd == "done-item":
+        if len(args) != 3:
+            raise FleetError("usage: fleet done-item <manifest> <item>")
+        log(f"done: {backlog_set(m, args[2], 'x')}")
+    elif cmd == "merged":
+        if len(args) < 4 or not all(a.isdigit() for a in args[3:]):
+            raise FleetError("usage: fleet merged <manifest> <step> <pr>...")
+        merged(m, s, args[2], [int(a) for a in args[3:]])
     elif cmd == "status":
         status(m, s)
     elif cmd == "mark":
