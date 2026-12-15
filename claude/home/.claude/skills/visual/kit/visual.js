@@ -2,7 +2,7 @@
  * visual.js: zero-dependency figure kit. Classic script: works from file://, offline.
  *
  * MARKUP
- *   <figure class="vz-figure" id="f1" data-form="<form>" [data-vz="player|stepper|layers|lab|reveal"] [data-illustrative] [data-loop]>
+ *   <figure class="vz-figure" id="f1" data-form="<form>" [data-vz="player|stepper|layers|lab|reveal"] [data-illustrative]>
  *     <figcaption>The finding, as a sentence.</figcaption>
  *     <svg class="vz-stage" width="640" height="260" viewBox="0 0 640 260" role="img" aria-label="...">...END STATE...</svg>
  *     [pattern markup, see below]
@@ -10,16 +10,16 @@
  *     <script type="application/json" class="vz-scene">{ ...scene... }</script>
  *   </figure>
  *   data-form (required, rule `form`) names the figure type picked for the idea. Forms: table, bar, stacked,
- *   line, dumbbell, diagram, stat, player, stepper, layers, lab, reveal. The markup must fit it: table needs
+ *   line, dumbbell, timeline, diagram, stat, player, stepper, layers, lab, reveal. The markup must fit it: table needs
  *   table.vz-table; stat needs .vz-stats > .vz-stat; bar/stacked/dumbbell need an svg.vz-stage with 2+ rect or
- *   circle data marks (not .vz-box); line needs a path or polyline that is not .vz-axis; diagram needs 2+
- *   connectors (path/line, not .vz-axis) and 2+ .vz-box nodes; the five interactive forms need data-vz equal
+ *   circle data marks (not .vz-box); line needs a path or polyline that is not .vz-axis; timeline needs 2+
+ *   rect marks on a common time axis; diagram needs a connector (path or line other than .vz-axis)
+ *   between 2+ .vz-box or [data-node] nodes. The five interactive forms need data-vz equal
  *   to data-form. `visual new <name> --form a,b,c` copies the gallery.html starter for each form.
- *   width and height on every svg.vz-stage are required (set them to the viewBox size; `visual check`
- *   rule stage-width). The stage renders at that size and shrinks proportionally on narrow screens.
- *   STATIC FIGURE: omit data-vz (and the scene script). The kit adds only the "Figure N" badge: no
- *   controls, no errors. A static figure may hold an svg.vz-stage or a table instead.
- *   TABLE FIGURE: <figure class="vz-figure" id="t1"><figcaption>..</figcaption>
+ *   width and height on every svg.vz-stage are required. Match the viewBox aspect ratio.
+ *   The stage renders at the chosen size and shrinks proportionally on narrow screens.
+ *   STATIC FIGURE: omit data-vz and the scene script. Static figures have no playback controls.
+ *   TABLE FIGURE: <figure class="vz-figure" id="t1" data-form="table"><figcaption>..</figcaption>
  *     <table class="vz-table"><thead><tr><th scope="col">Check</th><th scope="col">Was</th><th scope="col">Now</th></tr></thead>
  *     <tbody><tr><th scope="row">Row</th><td class="vz-was" data-label="Was">..</td><td class="vz-now" data-label="Now">..</td></tr></tbody></table></figure>
  *   data-label feeds the stacked-card layout under 520px. Use this, not SVG text, for text comparisons
@@ -27,24 +27,24 @@
  *   STAT FIGURE (HTML, no SVG): <figure class="vz-figure" data-form="stat"><figcaption>..</figcaption>
  *     <div class="vz-stats"><div class="vz-stat [vz-stat-hero]"><div class="vz-stat-num">2 h</div>
  *     <div class="vz-stat-label">Median first reply</div><div class="vz-stat-was">was 9 h</div></div>..</div></figure>
- *   2-4 tiles; .vz-stat-was is optional; mark one tile vz-stat-hero. Wraps to 2 columns at 390px.
+ *   2-4 stats with optional .vz-stat-was. Mark one vz-stat-hero. Uses a single column at 390px.
  *   Static SVG forms: muted marks use .vz-fill-muted, emphasis uses .vz-fill-1 / .vz-stroke-1, arrowheads use a
- *   <marker> whose path has class vz-arrow (or vz-arrow-1). Size text 14px per 400 viewBox width (11 x width / 324 minimum).
- *   The kit adds a "Figure N" badge (and an "Illustrative" badge for data-illustrative),
- *   the controls, and the theme toggle. The static SVG IS the end state: with no JS, or under
- *   prefers-reduced-motion, the figure shows it unchanged and nothing animates.
+ *   <marker> whose path has class vz-arrow (or vz-arrow-1). Aim for 15px text per 400 viewBox width.
+ *   The kit labels illustrative data, adds controls and a theme toggle. With no JS, provide a
+ *   meaningful overview in the markup. For labs, show the initial input and calculated output.
  *
  * SCENE (data, applied by seek(t); one requestAnimationFrame clock drives play, scrub and step)
- *   "duration": seconds.
+ *   "duration": positive seconds. Opening a player or stepper shows the full overview, paused.
  *   "tracks": [{ "sel": "#dot", "attr": "cx" | "transform" | "text", "keys": [[t, value], ...], "ease": "inout|in|out|lin" }]
  *       Numbers interpolate; strings with the same shape ("translate(0 10)") interpolate their numbers;
- *       other values step. Before the first key / after the last key the value holds.
+ *       text labels change at the specified keys. Before the first key / after the last key the value holds.
  *   "resize":   [{ "sel", "attr": "height", "from", "to", "t0", "t1" }]   a two-key track
  *   "draw":     [{ "sel", "t0", "t1" }]                  stroke reveal; the end state is the plain path
  *   "flow":     [{ "sel", "t0", "t1", "speed": 30, "dash": "8 6" }]   dashes moving along a path until t1
  *   "emphasis": [{ "sel", "t0", "t1", "scale": 1.15 }]   a pulse; scale returns to 1
- *   "steps":    [t0, t1, ...]                             stepper only: the time each step shows
- *   "lab":      { "label", "min", "max", "step", "value", "unit", "expr": "x * 12", "formula",
+ *   "steps":    [t0, t1, ...]  Strictly increasing times in seconds. Required for a stepper.
+ *                On a player, optional stops for manual navigation. Otherwise uses keyframe times.
+ *   "lab":      { "label", "min", "max", "step", "value", "prefix", "unit", "expr": "x * 12", "formula",
  *                 "readout", "outPrefix", "outSuffix", "bind": "#text-id" }
  *                lab only: the slider maps min..max onto 0..duration; bind shows the readout on that SVG text
  *       (expr is trusted author code, evaluated with x bound to the slider value)
@@ -52,28 +52,29 @@
  *   like hex colors (#add, #fade) because `visual check` scans scripts for raw colors.
  *
  * PATTERNS
- *   player:  Play/Pause, scrub bar, speed. Keys on the figure: Space, Left, Right.
- *   stepper: <ol class="vz-steps"><li>Step text</li>...</ol> (one li per scene step). Prev/Next, #step-n
- *            deep link (#<figure-id>-step-n for the second and later steppers).
+ *   player + stepper: Play once, pause/resume, restart, previous/next, overview, seek, speed.
+ *            On the focused figure, use Space to play, arrows to step, Home to restart, End for overview.
+ *            Reduced motion offers manual navigation only. No autoplay, looping or forced transitions.
+ *   stepper: <ol class="vz-steps"><li>What changed and why.</li>...</ol> (one li per scene step).
+ *            Pick a step to inspect it. Return restores the previous position. #step-n deep link
+ *            (#<figure-id>-step-n for the second and later steppers). Play pauses to read each note.
  *   layers:  <g data-layer="id" data-label="Name"> groups in the SVG become toggle pills.
  *   lab:     a range slider, a computed readout and the formula, from scene.lab.
- *   reveal:  <section class="vz-level" [data-target="#svg-group"] [data-open]>   (collapsed levels dim their group)<h4>Title</h4>
+ *   reveal:  <section class="vz-level" [data-target="#svg-group"] [data-open]><h4>Title</h4>
  *            <div class="vz-body">...<button class="vz-chip" data-source="s1">Name</button></div></section>
  *            and <aside class="vz-sources"><div id="s1"><h5>..</h5><p>..</p></div></aside>.
  *
  * RENDER HOOKS
  *   window.visual = { ready: Promise, figures: [{ id, duration, animated, steps, seek(t), goto(i),
- *     play(), pause() }], expandForPrint() }. Export drives frames through seek(t) only (deterministic).
+ *     play(), pause(), overview() }], expandForPrint() }. Export drives frames through seek(t) only.
+ *   Await visual.ready before capture. It rejects with figure context on invalid scene data.
  */
 (function () {
   'use strict';
-  var NS = 'http' + '://www.w3.org/2000/svg';
   var doc = document;
-  var reduce = false;
-  try { reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches; } catch (e) { /* no matchMedia */ }
+  var motion = window.matchMedia('(prefers-reduced-motion: reduce)');
+  var reduce = motion.matches;
   var visual = window.visual = { figures: [], expandForPrint: expandForPrint };
-  var resolveReady;
-  visual.ready = new Promise(function (r) { resolveReady = r; });
 
   function clamp(v, a, b) { return Math.min(b, Math.max(a, v)); }
   function make(tag, props, parent) {
@@ -108,19 +109,29 @@
     }
     return u < 1 ? a : b;
   }
-  function valueAt(keys, ease, t) {
+  function valueAt(keys, ease, t, label) {
     var n = keys.length;
     if (t <= keys[0][0]) return keys[0][1];
     if (t >= keys[n - 1][0]) return keys[n - 1][1];
     for (var i = 1; i < n; i++) {
       if (t <= keys[i][0]) {
         var a = keys[i - 1], b = keys[i];
+        if (label) return t < b[0] ? a[1] : b[1];
         return lerp(a[1], b[1], EASE[ease || 'inout']((t - a[0]) / (b[0] - a[0])));
       }
     }
   }
-  function compile(scene, svg) {
-    var ops = [];
+  function checkTimes(times, duration, where) {
+    if (!Array.isArray(times) || !times.length || times.some(function (t, i) {
+      return !Number.isFinite(t) || t < 0 || t > duration || (i > 0 && t <= times[i - 1]);
+    })) throw new Error(where + ' needs increasing times from 0 to ' + duration + ' seconds');
+  }
+  function compile(f) {
+    var scene = f.scene, svg = f.svg, ops = [], stops = new Set([0, f.duration]);
+    function mark(times, sel) {
+      checkTimes(times, f.duration, 'scene ' + sel);
+      times.forEach(function (t) { stops.add(t); });
+    }
     function pick(sel) {
       var els = all(sel, svg);
       if (!els.length) throw new Error('scene selector matches nothing: ' + sel);
@@ -128,18 +139,23 @@
     }
     function track(tr) {
       var els = pick(tr.sel), keys = tr.keys;
-      if (!keys || !keys.length) throw new Error('track has no keys: ' + tr.sel);
+      if (!tr.attr || !Array.isArray(keys) || keys.some(function (k) {
+        return !Array.isArray(k) || k.length !== 2 || (typeof k[1] !== 'string' && !Number.isFinite(k[1]));
+      })) throw new Error('track needs attr and [time, value] keys for ' + tr.sel);
+      mark(keys.map(function (k) { return k[0]; }), tr.sel);
+      if (tr.ease != null && !Object.hasOwn(EASE, tr.ease)) throw new Error('unknown ease ' + tr.ease + ' for ' + tr.sel);
       ops.push(function (t) {
-        var v = valueAt(keys, tr.ease, t);
+        var v = valueAt(keys, tr.ease, t, tr.attr === 'text');
         els.forEach(function (e) { if (tr.attr === 'text') e.textContent = v; else e.setAttribute(tr.attr, v); });
       });
     }
     (scene.tracks || []).forEach(track);
     (scene.resize || []).forEach(function (r) {
-      track({ sel: r.sel, attr: r.attr, ease: r.ease, keys: [[r.t0 || 0, r.from], [r.t1, r.to]] });
+      track({ sel: r.sel, attr: r.attr, ease: r.ease, keys: [[r.t0 ?? 0, r.from], [r.t1, r.to]] });
     });
     (scene.draw || []).forEach(function (d) {
-      var els = pick(d.sel), t0 = d.t0 || 0;
+      var els = pick(d.sel), t0 = d.t0 ?? 0;
+      mark([t0, d.t1], d.sel);
       els.forEach(function (e) { e.setAttribute('pathLength', '1'); });
       ops.push(function (t) {
         var u = clamp((t - t0) / (d.t1 - t0), 0, 1);
@@ -150,7 +166,8 @@
       });
     });
     (scene.flow || []).forEach(function (f) {
-      var els = pick(f.sel), t0 = f.t0 || 0, t1 = f.t1 == null ? scene.duration : f.t1;
+      var els = pick(f.sel), t0 = f.t0 ?? 0, t1 = f.t1 ?? scene.duration;
+      mark([t0, t1], f.sel);
       ops.push(function (t) {
         els.forEach(function (e) {
           if (t >= t0 && t < t1) {
@@ -162,6 +179,7 @@
     });
     (scene.emphasis || []).forEach(function (m) {
       var els = pick(m.sel);
+      mark([m.t0, m.t1], m.sel);
       ops.push(function (t) {
         var u = (t - m.t0) / (m.t1 - m.t0), on = u > 0 && u < 1;
         els.forEach(function (e) {
@@ -170,22 +188,22 @@
         });
       });
     });
+    if (f.pattern === 'player' || f.pattern === 'stepper') {
+      if (!ops.length) throw new Error(f.pattern + ' needs a scene with a visible change');
+      if (f.pattern === 'player' && scene.steps == null) f.steps = Array.from(stops).sort(function (a, b) { return a - b; });
+      checkTimes(f.steps, f.duration, 'scene.steps');
+    }
     return function (t) { ops.forEach(function (op) { op(t); }); };
   }
 
-  // ---- the one clock ------------------------------------------------------
-  var running = [], raf = 0, last = 0;
+  // Only the guide the reader started can move. Export never starts this clock.
+  var active = null, raf = 0, last = 0;
   function tick(now) {
-    var dt = Math.min((now - last) / 1000, 0.1);
+    var dt = clamp((now - last) / 1000, 0, 0.1);
     last = now;
-    running.slice().forEach(function (f) { f.advance(dt); });
-    raf = running.length ? requestAnimationFrame(tick) : 0;
+    active.advance(dt);
+    if (active) raf = requestAnimationFrame(tick);
   }
-  function startClock(f) {
-    if (running.indexOf(f) < 0) running.push(f);
-    if (!raf) { last = performance.now(); raf = requestAnimationFrame(tick); }
-  }
-  function stopClock(f) { var i = running.indexOf(f); if (i >= 0) running.splice(i, 1); }
 
   // ---- figure -------------------------------------------------------------
   function Fig(node, n) {
@@ -194,131 +212,225 @@
     f.node = node; f.n = n; f.id = node.id || 'figure-' + n;
     f.pattern = node.getAttribute('data-vz');
     f.svg = node.querySelector('svg.vz-stage');
-    f.duration = f.scene.duration || (f.pattern === 'lab' ? 1 : 0);
-    f.steps = f.scene.steps || [];
-    f.animated = f.pattern === 'player' && f.duration > 0;
-    f.speed = 1; f.t = 0; f.playing = false; f.tw = null; f.views = [];
-    var apply = f.svg ? compile(f.scene, f.svg) : function () {};
-    f.emit = function () { f.views.forEach(function (v) { v(); }); };
-    f.seek = function (t) { f.t = clamp(+t || 0, 0, f.duration); apply(f.t); f.emit(); };
-    f.goto = function () {};
-    f.print = function () {};
-    f.play = function () {
-      if (reduce) { f.seek(f.duration); return; }
-      if (f.t >= f.duration) f.seek(0);
-      f.playing = true; startClock(f); f.emit();
+    f.duration = f.scene.duration ?? (f.pattern === 'lab' ? 1 : 0);
+    f.steps = f.scene.steps ?? [];
+    f.animated = f.pattern === 'player';
+    f.speed = 1; f.t = 0; f.playing = false; f.views = [];
+    if (f.animated || f.pattern === 'stepper' || f.pattern === 'lab') {
+      if (!f.svg) throw new Error(f.pattern + ' needs svg.vz-stage');
+      if (!Number.isFinite(f.duration) || f.duration <= 0) throw new Error(f.pattern + ' needs a positive scene.duration');
+    }
+    var apply = f.svg ? compile(f) : function () {};
+    f.emit = function () { f.views.forEach(function (view) { view(); }); };
+    f.seek = function (t, overview) {
+      if (!Number.isFinite(t)) throw new Error(f.id + ' needs a finite seek time');
+      f.t = clamp(t, 0, f.duration);
+      f.isOverview = !!overview;
+      apply(f.t);
+      f.emit();
     };
-    f.pause = function () { f.playing = false; f.tw = null; stopClock(f); f.emit(); };
-    f.tween = function (to, d) {
-      if (reduce || !d) { f.pause(); f.seek(to); return; }
-      f.tw = { a: f.t, b: to, e: 0, d: d }; f.playing = true; startClock(f);
-    };
-    f.advance = function (dt) {
-      if (f.tw) {
-        var w = f.tw; w.e += dt;
-        var u = clamp(w.e / w.d, 0, 1);
-        f.seek(w.a + (w.b - w.a) * EASE.inout(u));
-        if (u >= 1) f.pause();
-        return;
-      }
-      var t = f.t + dt * f.speed;
-      if (t >= f.duration) {
-        if (node.hasAttribute('data-loop')) t -= f.duration;
-        else { f.seek(f.duration); f.pause(); return; }
-      }
-      f.seek(t);
+    f.goto = f.print = f.play = function () {};
+    f.pause = function () {
+      if (f === active) { cancelAnimationFrame(raf); active = null; }
+      f.playing = false;
+      f.emit();
     };
 
-    var head = make('div', { cls: 'vz-head' });
-    if (!node.querySelector('.vz-badge')) make('span', { cls: 'vz-badge', text: 'Figure ' + n }, head);
     if (node.hasAttribute('data-illustrative') && !node.querySelector('.vz-badge-illus')) {
-      make('span', { cls: 'vz-badge vz-badge-illus', text: 'Illustrative', title: 'Stand-in numbers, not measured data' }, head);
+      var source = node.querySelector('.vz-source') || make('p', { cls: 'vz-source' }, node);
+      source.prepend(make('span', { cls: 'vz-badge vz-badge-illus', text: 'Illustrative', title: 'Sample data' }));
     }
-    node.insertBefore(head, node.firstChild);
     var cap = node.querySelector('figcaption');
     if (!node.hasAttribute('aria-label') && cap) node.setAttribute('aria-label', 'Figure ' + n + ': ' + cap.textContent.trim());
     if (f.svg && !f.svg.hasAttribute('aria-label') && cap) f.svg.setAttribute('aria-label', cap.textContent.trim());
     if (PATTERNS[f.pattern]) PATTERNS[f.pattern](f);
   }
 
-  var PATTERNS = {
-    player: function (f) {
-      f.node.setAttribute('tabindex', '0');
-      var bar = after(f.svg, make('div', { cls: 'vz-bar' }));
-      var play = btn('Play', 'vz-btn', bar);
-      var scrub = make('input', { type: 'range', cls: 'vz-scrub', min: 0, max: 1000, step: 1, value: 0, 'aria-label': 'Scrub through time' }, bar);
-      var time = make('span', { cls: 'vz-time', 'aria-hidden': 'true' }, bar);
-      var sp = make('select', { cls: 'vz-select', 'aria-label': 'Playback speed' }, bar);
-      [0.5, 1, 2].forEach(function (s) { make('option', { value: s, text: s + 'x' }, sp).selected = s === 1; });
-      var toggle = function () { if (f.playing) f.pause(); else f.play(); };
-      play.onclick = toggle;
-      // Read the target before pause(): pause() re-renders the views, which writes the current time back into scrub.value.
-      scrub.oninput = function () { var v = +scrub.value; f.pause(); f.seek(v / 1000 * f.duration); };
-      sp.onchange = function () { f.speed = +sp.value; };
-      f.views.push(function () {
-        var lab = f.playing ? 'Pause' : 'Play';
-        play.textContent = lab; play.title = lab; play.setAttribute('aria-label', lab);
-        scrub.value = f.duration ? f.t / f.duration * 1000 : 0;
-        time.textContent = f.t.toFixed(1) + ' / ' + f.duration.toFixed(1) + ' s';
+  // ---- guided playback and manual exploration -----------------------------
+  // The live stage is hidden in print. Each panel needs its own visible markers,
+  // masks and labels, with no duplicate IDs competing for the same fragment.
+  function printStage(f, index) {
+    var svg = f.svg.cloneNode(true), nodes = [svg].concat(all('*', svg));
+    var ids = new Map(), prefix = 'vz-print-' + f.n + '-' + index + '-';
+    nodes.forEach(function (el) {
+      if (!el.id) return;
+      if (ids.has(el.id)) throw new Error(f.id + ': duplicate SVG id ' + el.id);
+      var id = prefix + ids.size;
+      while (doc.getElementById(id)) id += '-';
+      ids.set(el.id, id);
+      el.id = id;
+    });
+    function urls(value) {
+      return value.replace(/url\(\s*(['"]?)#([^'")\s]+)\1\s*\)/gi, function (match, quote, id) {
+        return ids.has(id) ? 'url(#' + ids.get(id) + ')' : match;
       });
-      f.node.addEventListener('keydown', function (e) {
-        var tg = e.target.tagName;
-        if (tg === 'SELECT') return;
-        if (e.key === ' ') { if (tg === 'BUTTON') return; e.preventDefault(); toggle(); }
-        else if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && tg !== 'INPUT') {
-          e.preventDefault(); f.pause(); f.seek(f.t + (e.key === 'ArrowRight' ? 0.5 : -0.5));
-        }
+    }
+    nodes.forEach(function (el) {
+      if (el.localName === 'style') el.textContent = urls(el.textContent);
+      Array.from(el.attributes).forEach(function (attr) {
+        var name = attr.localName, value = attr.value;
+        if (name === 'href' && value[0] === '#' && ids.has(value.slice(1))) {
+          attr.value = '#' + ids.get(value.slice(1));
+        } else if (/^aria-(labelledby|describedby|controls|owns|details|activedescendant|flowto|errormessage)$/.test(name)) {
+          attr.value = value.replace(/\S+/g, function (id) { return ids.get(id) || id; });
+        } else if (/url\(/i.test(value)) attr.value = urls(value);
       });
-      f.print = function () { f.pause(); f.seek(f.duration); };
-      f.seek(reduce ? f.duration : 0);
-      if (!reduce && f.node.getAttribute('data-autoplay') !== 'false') f.play();
-    },
+    });
+    return svg;
+  }
 
-    stepper: function (f) {
-      var list = f.node.querySelector('.vz-steps'), items = list ? all('li', list) : [], steps = f.steps;
-      if (!steps.length || items.length !== steps.length) throw new Error('stepper needs one .vz-steps li per scene step');
-      var bar = after(f.svg, make('div', { cls: 'vz-bar' }));
-      var prev = btn('Previous step', 'vz-btn', bar);
-      var count = make('span', { cls: 'vz-count', 'aria-live': 'polite' }, bar);
-      var next = btn('Next step', 'vz-btn', bar);
-      var first = all('figure[data-vz="stepper"]')[0] === f.node;
-      f.cur = 0;
-      items.forEach(function (li, i) {
-        var b = make('button', { type: 'button', cls: 'vz-step-btn' });
-        while (li.firstChild) b.appendChild(li.firstChild);
-        li.appendChild(b);
-        b.onclick = function () { f.goto(i); };
-      });
-      f.goto = function (i) {
-        i = clamp(i, 0, steps.length - 1);
-        f.tween(steps[i], 0.6);
-        try { history.replaceState(null, '', '#' + (first ? '' : f.id + '-') + 'step-' + (i + 1)); } catch (e) { /* no history */ }
-      };
-      prev.onclick = function () { f.goto(f.cur - 1); };
-      next.onclick = function () { f.goto(f.cur + 1); };
-      f.views.push(function () {
-        f.cur = 0;
-        steps.forEach(function (s, i) { if (s <= f.t + 1e-6) f.cur = i; });
-        items.forEach(function (li, i) { if (i === f.cur) li.setAttribute('aria-current', 'step'); else li.removeAttribute('aria-current'); });
-        count.textContent = 'Step ' + (f.cur + 1) + ' of ' + steps.length;
-        prev.disabled = f.cur === 0; next.disabled = f.cur === steps.length - 1;
-      });
-      f.print = function () {
+  function guide(f) {
+    var steps = f.steps, notes = all('.vz-steps > li', f.node), stepper = f.pattern === 'stepper';
+    if ((stepper || notes.length) && notes.length !== steps.length) {
+      throw new Error(f.pattern + ' needs one .vz-steps li per scene step');
+    }
+    var first = doc.querySelector('figure[data-vz="stepper"]') === f.node;
+    var prefix = '#' + (first ? '' : f.id + '-') + 'step-';
+    var saved = null, scrubbing = false, hold = 0;
+    var bar = after(f.svg, make('div', { cls: 'vz-bar vz-guide', role: 'group', 'aria-label': 'Walkthrough' }));
+    var actions = make('div', { cls: 'vz-actions' }, bar);
+    var play = btn('Play', 'vz-btn vz-play', actions);
+    var restart = btn('Restart', 'vz-btn vz-restart', actions);
+    var prev = btn('Previous step', 'vz-btn vz-prev', actions);
+    var next = btn('Next step', 'vz-btn vz-next', actions);
+    var overview = btn('Overview', 'vz-btn vz-overview', actions);
+    restart.textContent = '↺'; prev.textContent = '←'; next.textContent = '→';
+    var track = make('div', { cls: 'vz-progress' }, bar);
+    var scrub = make('input', { type: 'range', cls: 'vz-scrub', min: 0, max: 1000, step: 1, 'aria-label': 'Scrub through time' }, track);
+    var end = f.duration.toFixed(1);
+    var widest = stepper ? 'Step ' + steps.length + ' of ' + steps.length : end + ' / ' + end + ' s';
+    var time = make('span', { cls: 'vz-time', 'data-widest': widest }, track);
+    var speed = make('select', { cls: 'vz-select', 'aria-label': 'Playback speed' }, track);
+    var back = btn('Return', 'vz-btn vz-return', track);
+    [0.5, 1, 2].forEach(function (s) { make('option', { value: s, text: s + '×' }, speed).selected = s === 1; });
+    if (stepper) time.setAttribute('aria-live', 'polite');
+
+    function link() {
+      if (!stepper) return;
+      if (f.cur >= 0) history.replaceState(null, '', prefix + (f.cur + 1));
+      else if (location.hash.startsWith(prefix)) history.replaceState(null, '', location.href.split('#')[0]);
+    }
+    function jump(t, remember, full) {
+      if (remember && saved === null && !f.isOverview && f.t !== t) saved = f.t;
+      scrubbing = false;
+      f.pause();
+      f.seek(t, full);
+      link();
+    }
+    function commit(t) { saved = null; jump(t); }
+    f.goto = function (i) { jump(steps[clamp(i, 0, steps.length - 1)], true, false); };
+    f.overview = function () { jump(f.duration, true, true); };
+    f.play = function () {
+      if (reduce || f.playing) return;
+      if (active) active.pause();
+      saved = null;
+      scrubbing = false;
+      if (f.t >= f.duration) f.seek(0);
+      active = f;
+      last = performance.now();
+      f.playing = true;
+      f.emit();
+      link();
+      raf = requestAnimationFrame(tick);
+    };
+    f.advance = function (dt) {
+      var elapsed = dt * f.speed, before = f.cur;
+      // Only guided reading gets extra dwell time. Seeking and video retain the authored timing.
+      if (hold > 0) { hold -= elapsed; return; }
+      var stop = stepper && before + 1 < steps.length ? steps[before + 1] : f.duration;
+      f.seek(Math.min(f.t + elapsed, stop));
+      if (f.cur !== before) link();
+      if (f.t >= f.duration) f.pause();
+    };
+
+    var noteButtons = notes.map(function (li, i) {
+      var b = make('button', { type: 'button', cls: 'vz-step-btn' });
+      while (li.firstChild) b.appendChild(li.firstChild);
+      li.appendChild(b);
+      b.onclick = function () { f.goto(i); };
+      return b;
+    });
+    play.onclick = function () { if (f.playing) f.pause(); else f.play(); };
+    restart.onclick = function () { commit(0); };
+    prev.onclick = function () { jump(steps[f.t > steps[f.cur] ? f.cur : f.cur - 1]); };
+    next.onclick = function () { if (f.isOverview) commit(steps[0]); else jump(steps[f.cur + 1]); };
+    overview.onclick = f.overview;
+    back.onclick = function () { if (saved !== null) commit(saved); };
+    // A drag can produce many inputs, even crossing the saved time. Bookmark only its origin.
+    scrub.onpointerdown = function () { scrubbing = false; if (f.playing) f.pause(); };
+    scrub.oninput = function () {
+      jump(+scrub.value / 1000 * f.duration, !scrubbing);
+      scrubbing = true;
+    };
+    scrub.onchange = scrub.onpointercancel = scrub.onblur = function () { scrubbing = false; };
+    speed.onchange = function () { f.speed = +speed.value; };
+    f.node.setAttribute('tabindex', '0');
+    f.node.addEventListener('keydown', function (e) {
+      if (e.target !== f.node || e.metaKey || e.ctrlKey || e.altKey) return;
+      var key = { ' ': play, ArrowLeft: prev, ArrowRight: next, Home: restart, End: overview }[e.key];
+      if (key && !key.hidden) { e.preventDefault(); key.click(); }
+    });
+    f.views.push(function () {
+      var before = f.cur;
+      f.cur = -1;
+      if (!f.isOverview) steps.forEach(function (s, i) { if (s <= f.t) f.cur = i; });
+      if (before !== f.cur) {
+        notes.forEach(function (li, i) {
+          noteButtons[i].setAttribute('aria-pressed', String(i === f.cur));
+          if (i === f.cur) li.setAttribute('aria-current', 'step');
+          else li.removeAttribute('aria-current');
+        });
+        hold = stepper && f.cur >= 0 && f.t === steps[f.cur] ?
+          Math.max(1.5, notes[f.cur].textContent.trim().split(/\s+/).length / 3) : 0;
+      }
+      var label = f.playing ? 'Pause' : (f.t > 0 && f.t < f.duration ? 'Resume' : 'Play');
+      if (play.textContent !== label) {
+        play.textContent = label; play.title = label; play.setAttribute('aria-label', label);
+      }
+      play.hidden = speed.hidden = reduce;
+      prev.disabled = f.isOverview || f.t <= steps[0];
+      next.disabled = f.cur >= steps.length - 1;
+      overview.disabled = f.isOverview;
+      back.hidden = saved === null || (!f.isOverview && f.t === saved);
+      if (!back.hidden) {
+        back.title = 'Return to ' + saved.toFixed(1) + ' s';
+        back.setAttribute('aria-label', back.title);
+      }
+      // The diagram shows the full route while the guide is queued to start at the beginning.
+      scrub.value = f.isOverview ? 0 : f.t / f.duration * 1000;
+      var total = stepper ? steps.length + ' steps' : f.duration + ' s total';
+      var status = f.isOverview ? total : (stepper && f.cur >= 0 ?
+        'Step ' + (f.cur + 1) + ' of ' + steps.length : f.t.toFixed(1) + ' / ' + f.duration.toFixed(1) + ' s');
+      if (time.textContent !== status) {
+        time.textContent = status;
+        scrub.setAttribute('aria-valuetext', f.isOverview ? 'Overview. Guide at start. ' + total : status);
+      }
+    });
+
+    f.print = function () {
+      f.pause();
+      if (stepper) {
         var wrap = make('div', { cls: 'vz-print' });
         steps.forEach(function (t, i) {
           f.seek(t);
           var p = make('div', { cls: 'vz-panel' }, wrap);
-          make('p', { text: 'Step ' + (i + 1) + ': ' + items[i].textContent.trim() }, p);
-          p.appendChild(f.svg.cloneNode(true));
+          make('p', { text: 'Step ' + (i + 1) + '. ' + notes[i].textContent.trim() }, p);
+          p.appendChild(printStage(f, i));
         });
-        f.seek(f.duration);
         after(f.svg, wrap);
         f.node.classList.add('vz-printing');
-      };
-      var m = /^#(?:(.+)-)?step-(\d+)$/.exec(location.hash), idx = null;
-      if (m && (m[1] ? m[1] === f.id : first)) idx = clamp(+m[2] - 1, 0, steps.length - 1);
-      f.seek(steps[idx !== null ? idx : (reduce ? steps.length - 1 : 0)]);
-    },
+      }
+      f.seek(f.duration, true);
+    };
+    var match = stepper && /^#(?:(.+)-)?step-(\d+)$/.exec(location.hash);
+    var index = match && (match[1] ? match[1] === f.id : first) ? +match[2] - 1 : -1;
+    if (index >= 0 && index < steps.length) f.seek(steps[index]);
+    else f.seek(f.duration, true);
+  }
+
+  var PATTERNS = {
+    player: guide,
+    stepper: guide,
 
     layers: function (f) {
       var bar = after(f.svg, make('div', { cls: 'vz-bar', role: 'group', 'aria-label': 'Layers' }));
@@ -336,21 +448,35 @@
     lab: function (f) {
       var c = f.scene.lab;
       if (!c) throw new Error('lab figure needs scene.lab');
+      var step = c.step ?? 1, span = c.max - c.min;
+      if (![c.min, c.max, c.value, step, span].every(Number.isFinite) ||
+          step <= 0 || step > span || c.value < c.min || c.value > c.max) {
+        throw new Error('scene.lab needs finite min < max, a positive step within the range and an in-range value');
+      }
+      if (!c.expr || !c.label || !c.readout) throw new Error('scene.lab needs expr, label and readout');
+      var bound = c.bind != null ? f.svg.querySelector(c.bind) : null;
+      if (c.bind != null && !bound) throw new Error('scene.lab.bind matches nothing: ' + c.bind);
       var fn = new Function('x', 'return (' + c.expr + ');');
+      function calculate(x) {
+        var y = fn(x);
+        if (!Number.isFinite(y)) throw new Error('scene.lab.expr returned ' + y + ' for x=' + x);
+        return y;
+      }
+      calculate(c.min); calculate(c.max);
       var box = after(f.svg, make('div', { cls: 'vz-lab' }));
       var row = make('label', { cls: 'vz-lab-row' }, box);
       make('span', { text: c.label }, row);
-      var inp = make('input', { type: 'range', cls: 'vz-range', min: c.min, max: c.max, step: c.step || 1, value: c.value, 'aria-label': c.label }, row);
+      var inp = make('input', { type: 'range', cls: 'vz-range', min: c.min, max: c.max, step: step, value: c.value, 'aria-label': c.label }, row);
+      if (+inp.value !== c.value) throw new Error('scene.lab.value must align with scene.lab.step from min');
       var val = make('span', { cls: 'vz-lab-val' }, row);
       var out = make('p', { cls: 'vz-readout', 'aria-live': 'polite' }, box);
       make('p', { cls: 'vz-formula', text: c.formula || c.expr }, box);
-      var span = c.max - c.min, bound = c.bind ? f.svg.querySelector(c.bind) : null;
       inp.oninput = function () { f.seek((+inp.value - c.min) / span * f.duration); };
       f.views.push(function () {
-        if (doc.activeElement !== inp) inp.value = c.min + f.t / f.duration * span;
+        inp.value = c.min + f.t / f.duration * span;
         var x = +inp.value;
-        val.textContent = fmt(x) + (c.unit ? ' ' + c.unit : '');
-        var shown = (c.outPrefix || '') + fmt(fn(x)) + (c.outSuffix || '');
+        val.textContent = (c.prefix || '') + fmt(x) + (c.unit ? ' ' + c.unit : '');
+        var shown = (c.outPrefix || '') + fmt(calculate(x)) + (c.outSuffix || '');
         out.textContent = c.readout + ': ' + shown;
         if (bound) bound.textContent = shown;
       });
@@ -359,29 +485,33 @@
 
     reveal: function (f) {
       var levels = all('.vz-level', f.node), srcBox = f.node.querySelector('.vz-sources');
+      if (!levels.length) throw new Error('reveal needs at least one .vz-level');
       var dlg = make('dialog', { cls: 'vz-dialog', 'aria-label': 'Source' }, f.node);
       var body = make('div', {}, dlg);
       var close = btn('Close', 'vz-btn', dlg);
       close.onclick = function () { if (dlg.close) dlg.close(); else dlg.removeAttribute('open'); };
       var setters = levels.map(function (lv, i) {
         var h = lv.querySelector('h4'), b = lv.querySelector('.vz-body');
-        var target = lv.getAttribute('data-target') ? f.svg.querySelector(lv.getAttribute('data-target')) : null;
+        if (!h || !b) throw new Error('reveal level ' + (i + 1) + ' needs h4 and .vz-body');
+        var selector = lv.getAttribute('data-target');
+        var target = selector && f.svg ? f.svg.querySelector(selector) : null;
+        if (selector !== null && !target) throw new Error('reveal data-target matches nothing: ' + selector);
         var id = f.id + '-lvl-' + (i + 1);
         b.id = id;
         var t = make('button', { type: 'button', cls: 'vz-lvl-btn', 'aria-controls': id, text: h.textContent.trim() });
         h.textContent = ''; h.appendChild(t);
         var set = function (on) {
           t.setAttribute('aria-expanded', String(on)); b.hidden = !on;
-          if (target) target.style.opacity = on ? '' : '0.45';
+          if (target) target.setAttribute('data-vz-expanded', String(on));
         };
         t.onclick = function () { set(t.getAttribute('aria-expanded') !== 'true'); };
         set(reduce || lv.hasAttribute('data-open') || i === 0);
         return set;
       });
       all('[data-source]', f.node).forEach(function (chip) {
+        var sourceId = chip.getAttribute('data-source'), src = doc.getElementById(sourceId);
+        if (!src) throw new Error('reveal data-source matches nothing: ' + sourceId);
         chip.onclick = function () {
-          var src = doc.getElementById(chip.getAttribute('data-source'));
-          if (!src) return;
           var copy = src.cloneNode(true); copy.removeAttribute('id');
           body.textContent = ''; body.appendChild(copy);
           if (dlg.showModal) dlg.showModal(); else dlg.setAttribute('open', '');
@@ -404,7 +534,8 @@
     var root = doc.documentElement, saved = null;
     try { saved = localStorage.getItem('vz-theme'); } catch (e) { /* storage blocked */ }
     if (saved === 'light' || saved === 'dark') root.setAttribute('data-theme', saved);
-    var b = btn('Toggle theme', 'vz-theme', doc.body);
+    var b = btn('Toggle theme', 'vz-theme');
+    (doc.querySelector('.vz-page') || doc.body).prepend(b);
     b.onclick = function () {
       var dark = root.getAttribute('data-theme') === 'dark' ||
         (!root.getAttribute('data-theme') && window.matchMedia('(prefers-color-scheme: dark)').matches);
@@ -418,10 +549,17 @@
     theme();
     all('figure.vz-figure').forEach(function (node, i) {
       try { visual.figures.push(new Fig(node, i + 1)); }
-      catch (e) { console.error('visual: figure ' + (i + 1) + ': ' + e.message); }
+      catch (e) { throw new Error('visual: figure ' + (i + 1) + ': ' + e.message, { cause: e }); }
+    });
+    motion.addEventListener('change', function (e) {
+      reduce = e.matches;
+      if (reduce && active) active.overview();
+      visual.figures.forEach(function (f) { if (f.overview) f.emit(); });
     });
     window.addEventListener('beforeprint', expandForPrint);
-    resolveReady();
   }
-  if (doc.readyState === 'loading') doc.addEventListener('DOMContentLoaded', init); else init();
+  visual.ready = new Promise(function (resolve) {
+    if (doc.readyState === 'loading') doc.addEventListener('DOMContentLoaded', resolve);
+    else resolve();
+  }).then(init);
 })();

@@ -1,31 +1,47 @@
 #!/usr/bin/env node
-// visual <new|build|check|look>: one interactive figure page, shipped as self-contained HTML + PDF + GIF/MP4.
+import { parseArgs } from 'node:util';
 import { runCheck } from './lib/check.mjs';
 import { runBuild } from './lib/build.mjs';
 import { runLook } from './lib/look.mjs';
 import { runNew } from './lib/new.mjs';
 
-const WITH_VALUE = new Set(['pattern', 'form', 'dir', 'width', 'out']);
 const USAGE = `usage:
-  visual new <name> --form table|bar|stacked|line|dumbbell|diagram|stat|player|stepper|layers|lab|reveal[,more] [--dir D]
-  visual check <page.html> [--share]
-  visual look <page.html> [--out DIR]
-  visual build <page.html> --share [--gif] [--mp4] [--no-anim] [--width 800] [--out DIR]`;
+  visual new <name> --form table|timeline|bar|stacked|line|dumbbell|diagram|stat|player|stepper|layers|lab|reveal[,more] [--dir D]
+  visual check <page.html> [--share] [--no-print]
+  visual look <page.html> [--states] [--pdf] [--out DIR]
+  visual build <page.html> [--pdf] [--png] [--gif] [--mp4] [--width 800] [--out DIR]
+  visual build <page.html> --share [--gif | --mp4 | --no-anim] [--out DIR]
+Build writes offline HTML. --png adds one image per figure. --gif and --mp4 include posters.
+--share is the compatibility bundle with PDF and available animation formats.`;
 
+const commands = {
+  new: [runNew, ['form', 'pattern', 'dir'], []],
+  check: [runCheck, [], ['share', 'no-print']],
+  look: [runLook, ['out'], ['states', 'pdf']],
+  build: [runBuild, ['width', 'out'], ['share', 'no-anim', 'gif', 'mp4', 'pdf', 'png']],
+};
 const [cmd, ...rest] = process.argv.slice(2);
-const args = { pos: [], flags: {} };
-for (let i = 0; i < rest.length; i++) {
-  const a = rest[i];
-  if (!a.startsWith('--')) args.pos.push(a);
-  else if (WITH_VALUE.has(a.slice(2))) args.flags[a.slice(2)] = rest[++i];
-  else args.flags[a.slice(2)] = true;
+if (cmd === '--help' || (Object.hasOwn(commands, cmd) && rest.length === 1 && rest[0] === '--help')) {
+  console.log(USAGE);
+  process.exit(0);
 }
 
-const commands = { new: runNew, check: runCheck, build: runBuild, look: runLook };
 let code = 2;
 try {
-  if (!commands[cmd]) throw new Error(USAGE);
-  code = await commands[cmd](args);
+  if (!Object.hasOwn(commands, cmd)) throw new Error(USAGE);
+  const [run, strings, switches] = commands[cmd];
+  const options = Object.fromEntries([...strings, ...switches].map((k) => [k, { type: strings.includes(k) ? 'string' : 'boolean' }]));
+  const { positionals: pos, values: flags, tokens } = parseArgs({ args: rest, options, allowPositionals: true, tokens: true });
+  if (pos.length !== 1 || !pos[0].trim()) throw new Error(USAGE);
+  const seen = new Set();
+  for (const t of tokens) {
+    if (t.kind !== 'option') continue;
+    if (seen.has(t.name)) throw new Error(`duplicate --${t.name}`);
+    if (t.value !== undefined && !t.value.trim()) throw new Error(`empty value for --${t.name}`);
+    seen.add(t.name);
+  }
+  if (flags.pattern && flags.form) throw new Error('choose either --form or --pattern');
+  code = await run({ pos, flags });
 } catch (err) {
   console.error(`visual: ${err.message}`);
 }

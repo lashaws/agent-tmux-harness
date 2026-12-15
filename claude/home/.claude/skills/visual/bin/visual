@@ -1,2 +1,2 @@
-#!/usr/bin/env bash
-exec node "$(dirname "$0")/visual.mjs" "$@"
+#!/usr/bin/env node
+import './visual.mjs';

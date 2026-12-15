@@ -1,172 +1,148 @@
 ---
 name: visual
-description: Turn a brief into one figure page and pick the right figure type for it (chart, graph, table, diagram, animation, explainer, "walk me through how X works", something to email, a Slack or Teams post, slides) shipped as one self-contained HTML that works offline when double-clicked, plus a PDF, plus GIF/MP4 when a figure animates. If the current repo ships its own visual skill (e.g. `qt:visual`), use that one instead.
+description: Choose, create, revise and review charts, diagrams, animations and visual explainers. Use for requested visuals and when a comparison, architecture or walkthrough becomes clearer visually. Keep quick explanations inline. Apply alongside project visual skills.
 ---
 
-# visual
+# Visual explanations
 
-Brief in, one figure page out. Zero dependencies: Node built-ins, vanilla JS, headless Chrome, ffmpeg.
-CLI: `~/.claude/skills/visual/bin/visual <new|check|build|look>` (use this exact path so Codex and Gemini can run it too).
+Choose what helps the reader understand the point fastest. Honor the requested format and
+scope. Figure out the audience, destination and takeaway from context. Ask only when a missing
+answer changes the result. Keep design choices and drafts internal unless requested.
 
-The page is judged by one question: does a reader understand the point faster than from the
-text alone? A passing `check` only means the plumbing works. It says nothing about whether the
-page is good.
+## Decide what to deliver
 
-## Mode and format
+- **Plain answer.** A definition, one clear fact, a routine status update or a request to
+  rewrite a Slack message usually needs text. Email, slides or a team name alone do not
+  request a visual.
+- **Inline.** Use a small table for “compare these settings” or a short text diagram for
+  “which service calls which?” Keep labels legible in narrow chats and terminals with
+  a short arrow chain or vertical flow. Show only supplied components and relationships.
+  Label arrows with actions unless a separate component is specified. Scope the takeaway
+  to the path shown. A missing arrow does not prove two services never communicate.
+  Stop there when that answers the question. No file, browser or separate reviewer is needed.
+- **Standalone.** For “how does this whole system fit together?” or “walk me through why
+  this failed”, build a self-contained HTML page when branching paths, timing, scale or
+  exploration would overwhelm an inline answer. “I'm confused” is a cue to consider a
+  clearer explanation. A file should earn the extra step of opening it.
+- **Sharing.** Choose a still PNG for a single image, PDF for print or a multipage handout,
+  GIF for a short inline demonstration, MP4 for a video or slide, HTML for exploration.
+  Generate the formats the reader needs. Follow explicit requests for files or text only.
 
-- Mode: Share is the default and only mode in v1 (a file someone else opens, offline).
-- Format by destination:
-  - email, inline, Slack, Teams: GIF
-  - slides, deck, video: MP4
-  - animated figure with no format named: both
-- Always attach the PDF beside the HTML: some mail filters quarantine `.html`.
-- Static figures (tables, layers, lab, reveal) have no GIF/MP4; the PDF is their share format.
+**Project visual requirements.** Follow explicit user requests first, then the project's
+brand, design tokens and settings, even when there is no project skill. Read any local or
+namespaced visual skill and use the project's kit, tooling, data restrictions, destination,
+formats and approvals. Apply the design, interaction and independent review below to the
+project output. Keep project data in its approved environment. Do not create a second generic
+copy.
 
-## 1. Pick the form: you decide, never the user
+## Design for the question
 
-Choosing the form is this skill's job. Don't ask the user which chart they want, and don't default
-to a favorite. Decide each figure from the **shape of its data**, by this procedure:
+Start with one short headline stating the finding. “Approval took six of ten minutes” tells
+the reader what to see. Pair that clarity with precise diagrams for technical work. Match
+the form to what the reader needs to do.
 
-1. Split the brief into ideas. Write each one's finding as a sentence.
-2. For each finding, answer the questions in order. The first "yes" picks the form.
+| Reader task | Useful choices in the shared kit |
+| --- | --- |
+| Compare exact details or mixed units | `table` with aligned rows and both sides visible |
+| Compare magnitudes, ranks or paired changes | `bar` or `dumbbell` on a shared scale |
+| See proportions, a trend or a few independent numbers | `stacked`, `line` or `stat` |
+| Locate a wait, dependency or overlap | `timeline` for timing, `diagram` for connections |
+| Trace a moving part or walk through an explanation | `player` or `stepper` |
+| Inspect details, align views or test an input | `reveal`, `layers` or `lab` |
 
-| # | Question about the finding | Form (`--form`) |
-|---|---|---|
-| 1 | Is it one to four headline numbers, each understood on its own? | `stat` (or just a sentence, if there is one number) |
-| 2 | Does the reader set an input and watch a computed result? | `lab` |
-| 3 | Is it one number changing over time (5+ points), or a few such series? | `line` |
-| 4 | Is it how a whole splits into 2-5 parts? | `stacked` |
-| 5 | Is it the same measure before and after, for several items? | `dumbbell` |
-| 6 | Is it one measure compared across categories or ranked? | `bar` (sorted, horizontal) |
-| 7 | Is the point which things connect to which (feeds, calls, links), not what each one is? | `diagram`, or `player` if the movement over time is the point |
-| 8 | Is it an argument where each step needs its own explanation? | `stepper` |
-| 9 | Is it a hierarchy whose parts need sources or detail on demand? | `reveal` |
-| 10 | Is it two states of the same picture that overlay (same space)? | `layers` |
-| 11 | Is it attributes of items in words (before/after, A vs B, problem → fix)? | `table` |
-| 12 | None of the above | no figure: a sentence or a list in the text |
+- Ground every claim in the source. Check totals, units, scale, sequence, direction and
+  omitted cases. Distinguish measured values from estimates and invented examples. Keep
+  that distinction visible in each exported file.
+- Use space, alignment and direct labels to explain the structure. Give one thing priority.
+  Give color consistent meaning and reinforce it with text or shape. Route connectors
+  clear of unrelated marks, labels and nodes. Keep comparisons visible side by side.
+- Replace paragraphs in boxes with a table or short text. Use custom illustration when
+  the picture itself explains a concept. Avoid repetitive cards and decorative controls.
+- Design around the question. Adapt the starter freely. For a dense flow, try alternate
+  layouts and keep the one a reader can trace with the fewest detours.
+- Check at real reading size. Aim for labels near body size. Reflow, shorten or split a
+  crowded figure before shrinking it. In an SVG, 14px labels in a 400-wide viewBox render
+  at about 11px on a 320px stage. Treat 11px as the minimum.
 
-Tie-breakers:
-- Numbers beat words, but only for one shared measure: if every item has a number in the same
-  unit, rows 3-6 win. Mixed measures per row (pages, GB, pairs) stay a `table`.
-- Worked example (the life-wiki explainer): the steps today vs after → `table` (row 11; the point
-  is who does each step, not what connects); the links a page gains → `diagram` (row 7); the
-  problems and their fixes → `table` (mixed measures); token spend by kind → `stacked` (row 4).
-- Static beats interactive: pick `player`, `stepper`, `lab`, `reveal` or `layers` only when their
-  row is the first yes. Never pick one to make a page feel richer.
-- Over 12 categories in `bar` or `dumbbell`: show the top 8 and say what was left out.
-- Never hide half a comparison behind a toggle; both sides stay visible at once.
-- A page with two strong figures beats one with five weak ones. Drop any idea that lands on row 12.
+## Guide and explore
 
-3. Write the **figure plan** before building, one line per figure:
-   `Fig N · <finding sentence> · data: <shape> · form: <form> (row #)`, and put it in the reply.
-4. Every figure carries `data-form="<form>"`. `check` fails `form` when it is missing or the
-   markup doesn't fit it (a `bar` with no bars, a `table` with no table), and `svg-table` when an
-   SVG holds 12+ labels and no data marks.
+- Give the full picture first. For complex topics combine a guided route with clickable
+  steps or details. Let readers pause, explore freely and resume where they left off.
+- Use motion to show a meaningful change. Highlight what changed and why, keep context
+  still, and allow time to read. Start paused. Provide play, pause, rewind, speed,
+  manual steps and return to overview. Avoid autoplay and endless looping.
+- For a project player that starts automatically, disable autoplay in its supported
+  settings or use an overview as the first step and let the reader advance.
+- Keep controls keyboard accessible and clearly named. Provide a readable static
+  overview with JavaScript off and instant, user-directed steps with reduced motion.
 
-## 2. Figure craft
+## Build with the shared kit
 
-- One idea per figure. The caption states the finding ("Plan A runs over budget from Q3"), not
-  the topic ("Plan costs").
-- **Size.** A stage renders at its `width`/`height` attributes (set them to the viewBox size) and
-  shrinks on narrow screens. Text must stay 11px or taller at 390px, so text size ≥ 11 × viewBox
-  width ÷ 330. A 400-wide viewBox can use 14px text; a 640-wide one needs 22px. Prefer wide, short
-  figures. Keep the height under 1.3 × the width. A narrow viewBox (under ~560) renders small on
-  desktop: set `width`/`height` to 1.2 × the viewBox (e.g. 576 for 480) so desktop text is ~19px (1.35× read as too large);
-  the stage still shrinks on phones. Add a print rule (`.vz-stage { max-height: 6.5in }`) if the
-  bigger first figure pushes it off page 1.
-- **Hierarchy.** One thing is emphasized (accent color or weight); everything else is muted. Color
-  carries meaning (was = series-6, now = series-3, and so on), never decoration. Say what each
-  color means once, in the caption or a direct label, not in a legend box.
-- **Label directly** on the marks. Plain words; no jargon the reader has to look up.
-- Motion only for change over time. Never animate to decorate. The static SVG in the markup is
-  the end state: with JS off or reduced motion the figure must read correctly.
-- Mark stand-in numbers with `data-illustrative`. Never present invented numbers as measured.
-- Tokens only (`var(--series-1)`, `.vz-fill-2`, `.vz-line`). No hex, rgb() or hsl() in a figure or page script.
-- Scene ids: avoid names that look like hex colors (`#add`, `#fade`); the check scans scripts.
+Use the local CLI for shared figures. See `gallery.html` for starters and the header of
+`kit/visual.js` for markup, scene timing and the player API.
 
-## 3. Flow
-
-1. **Brief.** Who reads it, where (email, Slack, deck), and the one finding. Write the finding as a
-   sentence before drawing anything. Ask only if the finding is unclear.
-2. **Figure plan.** Run section 1 and write the plan lines.
-3. **Options** (when the main figure is a `diagram` or an interactive form): sketch 2-3 layouts of
-   it in the scratchpad, run `look` on each, and keep the one that reads fastest.
-4. **Scaffold:** `~/.claude/skills/visual/bin/visual new <name> --form <f>[,<f>...] [--dir D]` copies
-   the gallery starter for each form, in plan order, with the kit linked by relative path. Replace
-   the stand-in data and drop `data-illustrative` once the numbers are real.
-5. **Build:** `~/.claude/skills/visual/bin/visual build <name>.html --share [--gif] [--mp4] [--no-anim] [--width 800] [--out DIR]`.
-   Build runs `check` first and refuses on a failure. Fix every line check prints
-   (`FAIL [rule] message`); never bypass or loosen a rule.
-6. **Look and critique. Required; never skip.**
-   - `~/.claude/skills/visual/bin/visual look <out>/<name>.html` writes desktop light, desktop
-     dark and phone PNGs plus every PDF page as a PNG. Open each one with the Read tool.
-   - Read shrinks tall page PNGs, so text looks fine when it isn't. Judge text size only from
-     real-pixel crops of each figure (`sips -c 1000 1280 --cropOffset <y> 0 <copy>.png`; 390 wide
-     for phone), never from the full-page PNG. Give a fresh-eyes subagent the same rule.
-   - Grade it as a critic seeing it for the first time, and write the answers down:
-     1. In 5 seconds, can you state each figure's finding from the picture alone?
-     2. Is any figure text arranged in boxes that should be a table, or a picture that adds nothing to the text beside it?
-     3. Any line crossing a box or a label, any text overlap, clipping, or crowding?
-     4. Is the text the same size as the body text (not blown up, not tiny) at desktop and phone?
-     5. Any PDF page mostly empty, a caption split from its figure, or a figure cut in half?
-     6. Does the eye land on the one emphasized thing first?
-   - Fix every "no" and every defect, rebuild, and look again. Stop only when all six pass.
-   - For an important page, also have a subagent with fresh eyes grade the PNGs on the same six
-     questions, without your notes.
-7. **Media:** `ffprobe` the GIF/MP4 (codec, fps and duration match the scene).
-8. **Reply** with absolute markdown `file://` links (`%20` for spaces) to the HTML, the PDF, the
-   GIF/MP4 and the output folder, the figure plan, and one line on what the critique changed.
-
-## Check rules (`visual check <page.html> [--share]`)
-
-Exit 1 prints one line per failure; exit 2 means the check could not run.
-
-- `console-error`, `overflow-390` (sideways scroll at 390px), `control-name` (no accessible name)
-- `svg-text-390` (SVG text under 11px tall at 390px), `stage-width` (stage lacks width/height attributes)
-- `form` (no `data-form`, or markup that doesn't fit the declared form)
-- `svg-table` (12+ labels, no data marks: use `table.vz-table`)
-- `print-fit` (a figure taller than a letter page in print)
-- `figure-caption`, `illustrative-badge`, `empty-stage` (blank figure with JS off)
-- `reduced-motion` (anything still moving under prefers-reduced-motion), `raw-color`
-- with `--share`: `share-network` (any request besides the page itself, network blocked), `share-url` (any http(s) URL in the source)
-
-## Output
-
-`build` writes `<name>.out/` next to the page (or `--out`):
-- `<name>.html`: kit CSS/JS and local images inlined as data URIs
-- `<name>.pdf`: light theme; stepper prints one panel per step, layers all shown, reveal expanded
-- per animated figure: `<name>-figN.gif` (loops, warns over 5MB), `-figN.mp4` (H.264, yuv420p, muted), `-figN.png` poster
-- frames are headless Chrome at 2x, `seek(t)` at 24fps, so output is deterministic
-
-`look` writes its PNGs to a temp folder (or `--out DIR`) and prints their paths.
-
-## Markup in brief
-
-The header comment of `kit/visual.js` has the full spec; `gallery.html` has a working starter per form.
-
-```html
-<figure class="vz-figure" data-form="player" data-vz="player" data-illustrative>
-  <figcaption>The finding.</figcaption>
-  <svg class="vz-stage" viewBox="0 0 640 260" width="640" height="260" role="img" aria-label="...">END STATE</svg>
-  <p class="vz-source">Source: ...</p>
-  <script type="application/json" class="vz-scene">{"duration": 4, "tracks": [...]}</script>
-</figure>
-
-<figure class="vz-figure" data-form="table">  <!-- static figure: no data-vz -->
-  <figcaption>The finding.</figcaption>
-  <table class="vz-table"><thead><tr><th></th><th>Today</th><th>After</th></tr></thead>
-    <tbody><tr><th scope="row">Order</th><td class="vz-was" data-label="Today">Oldest first</td>
-    <td class="vz-now" data-label="After">Newest first</td></tr></tbody></table>
-</figure>
+```sh
+visual_cli="$HOME/.claude/skills/visual/bin/visual"
+"$visual_cli" new trace --form timeline,diagram
+"$visual_cli" build trace.html
+"$visual_cli" look trace.out/trace.html --states
 ```
 
-Scene motion: `tracks` (keyframes over SVG attributes or text), `flow`, `draw`, `emphasis`, `resize`.
-All motion runs on one requestAnimationFrame clock; never CSS keyframes or timers.
+- Between `new` and `build`, replace all sample content, captions, source notes, labels,
+  accessible descriptions and marks. Keep `data-illustrative` for stand-ins. Give each
+  `figure.vz-figure` its matching `data-form` and `figcaption`. Interactive figures also
+  use `data-vz`. Give `svg.vz-stage` numeric width and height and a complete static state.
+- Use kit color tokens and local assets. Use the kit clock for motion. Keep identifiers
+  distinct from hex colors. Use HTML tables for word comparisons.
+- Default to native system sans for headings, captions, prose, SVG labels and controls. Give
+  short headings a bold or semibold weight and gently tightened spacing. Keep prose regular
+  and use monospace where it helps read code, formulas or aligned labels. The default stack
+  works offline without a font download.
+- Set project color and font tokens on `:root`. Use project CSS rules for spacing and layout.
+  Unlayered project styles override the kit defaults in either stylesheet order. If the project
+  uses layers, declare `@layer vz-defaults, project;` before either layer is defined.
+  Set `--font` for the main typeface and optionally `--font-heading` and `--mono`. An explicit
+  `--serif` still sets heading type when `--font-heading` is unset.
+- `build` validates source and output and writes offline HTML in `<name>.out/` or `--out DIR`.
+  Add only needed flags from `--png`, `--pdf`, `--gif`, `--mp4`. PDF exports default to Letter
+  paper and 0.6-inch margins. Set a project `@page` rule to override either. Native browser
+  printing uses the browser’s paper settings unless the project defines its own. Use a player
+  for motion exports. The legacy `build --share` bundle includes HTML, PDF and available animation
+  formats. Add `--no-anim` to that bundle to omit motion exports. For an HTML audit run
+  `check trace.out/trace.html --share --no-print`. Omit `--no-print` for print checks.
+- Fix reported failures at the source. Keep builds local. Headless Chrome uses a fresh
+  temporary profile and an OS-chosen port, separate from the visible agent browser.
+  Report missing dependencies and exact guard refusals. Do not bypass a failed check.
+  Test skill changes with `node ~/.claude/skills/visual/test/run.mjs`.
 
-## Rules
+## Verify each standalone file, including revisions
 
-- Local only: never create a GitHub Actions workflow for this.
-- If Chrome or ffmpeg is missing, say so and stop. No lower-quality fallback (the CLI writes HTML and PDF, then exits 2 with a one-line reason).
-- Headless Chrome uses a fresh temp profile and an OS-chosen port; never the agent-browser profile or port 9222.
-- If a hook or guard refuses the Chrome launch, report the exact message; do not work around it.
-- Test the skill itself: `node ~/.claude/skills/visual/test/run.mjs`.
+1. **Inspect the finished files privately before opening anything for the user.** Run
+   the shared kit's `look` on built kit HTML with `--states`, adding `--pdf` for PDF output. Open the
+   renders at actual size, cropping tall images as needed. Check desktop light and dark,
+   a 390px phone, JavaScript off and reduced motion. Inspect every figure for overlap,
+   clipping, poor spacing, hard-to-read type and unclear connections.
+2. **Exercise every control.** Check keyboard use, guided progress, detours, return,
+   boundaries and resets. Inspect starts, transitions, midpoints and endings. Check every
+   PDF page for spacing, splits and missing content. Inspect each image and play each
+   clip. Use `ffprobe` to verify codec, frame rate and duration. Automated checks alone
+   cannot establish visual quality.
+3. **Require an independent review before delivery.** Use a fresh agent without inherited
+   conversation (`fork_turns="none"` where supported). Supply the exact final files and
+   renders without the intended finding or your conclusions. Keep data within the
+   authorized environment. Ask what they understood at a glance, what confused them and
+   what broke. Compare their reading with the source. Fix the causes of confusion and
+   defects, rebuild, inspect, retest and repeat the independent review until it passes.
+   If inspection or review is blocked, say why and keep the draft clearly unverified.
+
+## Deliver briefly
+
+- For a requested standalone visual, open the verified result for the user. Use the
+  `agent-browser` skill for visible HTML and the appropriate local viewer for other files.
+  Leave the delivered view open. Close only scratch tabs created for this task.
+- On revisions, update the same file. Refresh its tab only if open in the agent browser.
+  For a proactive visual, provide the path without opening or publishing the file.
+- Keep the reply to the takeaway and relevant files. In Codex and Gemini put each
+  absolute path on its own line. In Claude Code use absolute `file://` links with
+  spaces encoded as `%20`.
+- Creating a shareable file does not authorize sending or publishing it.

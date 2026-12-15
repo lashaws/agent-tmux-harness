@@ -51,6 +51,11 @@ subagents, SendMessage), use your tool's nearest equivalent.
   whole job, not a schedule. Add cron, launchd or cloud routines only when Lashaw names one.
 - **Harness fixes trigger themselves.** When Lashaw keeps asking for something, the fix fires on
   their own words or a hook, never a /command they must remember.
+- **Visuals.** Read `~/.claude/skills/visual/SKILL.md` for requested visuals, diagrams or charts
+  and when “I'm confused,” “walk me through,” “what changed,” a comparison, workflow or
+  architecture would be clearer visually. Keep simple answers inline. For a project visual,
+  read both skills even if the project skill is namespaced. Project rules win conflicts.
+  Every standalone visual needs independent review of the rendered result before delivery.
 - **Small tools we write over third-party ones.** Prefer a small dependency-free tool to another
   company's MCP server or package.
 - **Merged branches go without asking.** In Lashaw's personal repos, delete branches already
