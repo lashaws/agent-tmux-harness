@@ -70,7 +70,10 @@ Tie-breakers:
 - **Size.** A stage renders at its `width`/`height` attributes (set them to the viewBox size) and
   shrinks on narrow screens. Text must stay 11px or taller at 390px, so text size ≥ 11 × viewBox
   width ÷ 330. A 400-wide viewBox can use 14px text; a 640-wide one needs 22px. Prefer wide, short
-  figures. Keep the height under 1.3 × the width.
+  figures. Keep the height under 1.3 × the width. A narrow viewBox (under ~560) renders small on
+  desktop: set `width`/`height` to 1.2 × the viewBox (e.g. 576 for 480) so desktop text is ~19px (1.35× read as too large);
+  the stage still shrinks on phones. Add a print rule (`.vz-stage { max-height: 6.5in }`) if the
+  bigger first figure pushes it off page 1.
 - **Hierarchy.** One thing is emphasized (accent color or weight); everything else is muted. Color
   carries meaning (was = series-6, now = series-3, and so on), never decoration. Say what each
   color means once, in the caption or a direct label, not in a legend box.
@@ -97,6 +100,9 @@ Tie-breakers:
 6. **Look and critique. Required; never skip.**
    - `~/.claude/skills/visual/bin/visual look <out>/<name>.html` writes desktop light, desktop
      dark and phone PNGs plus every PDF page as a PNG. Open each one with the Read tool.
+   - Read shrinks tall page PNGs, so text looks fine when it isn't. Judge text size only from
+     real-pixel crops of each figure (`sips -c 1000 1280 --cropOffset <y> 0 <copy>.png`; 390 wide
+     for phone), never from the full-page PNG. Give a fresh-eyes subagent the same rule.
    - Grade it as a critic seeing it for the first time, and write the answers down:
      1. In 5 seconds, can you state each figure's finding from the picture alone?
      2. Is any figure text arranged in boxes that should be a table, or a picture that adds nothing to the text beside it?
