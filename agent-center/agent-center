@@ -464,20 +464,22 @@ VIEW_OK, VIEW_NO_CLIENT, VIEW_ELSEWHERE = "ok", "no command client", "home shown
 def command_view_state(home_window: str | None) -> str:
     """Why the loan does or does not stand. VIEW_OK when some client on session `command` is showing the command window
     (the one holding the TUI), focused or not: switching to another macOS app clears tmux's `focused` flag but the stage
-    must not blank. VIEW_NO_CLIENT when no client is there. VIEW_ELSEWHERE when one is, but a client NOT on `command` is
-    showing `home_window` (the lent agent's own window), so a second terminal looking at that agent still sees its real
-    pane."""
+    must not blank. VIEW_NO_CLIENT when no client is there. VIEW_ELSEWHERE when one is, but a client NOT on `command`
+    showing `home_window` (the lent agent's own window) was used more recently (tmux `client_activity`, last key
+    press) than every client on the command window: the terminal you touched last keeps the pane. A forgotten terminal
+    left on that window must not block the stage (2026-12-15: a day-old client on home:1 kept every agent off it)."""
     command_win = tmux("display-message", "-p", "-t", tui_pane_id(), "#{window_id}").strip()
-    on_command = elsewhere = False
-    for line in tmux("list-clients", "-F", "#{client_session}\t#{window_id}").splitlines():
-        sess, _, win = line.partition("\t")
+    command_at = elsewhere_at = None
+    for line in tmux("list-clients", "-F", "#{client_activity}\t#{client_session}\t#{window_id}").splitlines():
+        at, sess, win = line.split("\t")
         if sess == COMMAND_SESSION:
-            on_command = on_command or win == command_win
+            if win == command_win:
+                command_at = max(command_at or 0, int(at))
         elif home_window and win == home_window:
-            elsewhere = True
-    if not on_command:
+            elsewhere_at = max(elsewhere_at or 0, int(at))
+    if command_at is None:
         return VIEW_NO_CLIENT
-    return VIEW_ELSEWHERE if elsewhere else VIEW_OK
+    return VIEW_ELSEWHERE if elsewhere_at is not None and elsewhere_at > command_at else VIEW_OK
 
 
 def command_viewed(home_window: str | None) -> bool:

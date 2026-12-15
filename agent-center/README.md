@@ -22,6 +22,13 @@ captured by the harness; `AGENT_CENTER_CONFIG` overrides the path). Installed by
   7-9: `tiled` (the focus pane is first, so it is top-left). More than 9 panes: `tiled`. A bad shape stops
   agent-center at start with the key that is wrong.
 
+## The stage (loaned pane)
+
+The selected row's live pane is swapped into the `command` window beside the list while a terminal shows that
+window. A pane can only be in one place, so if another terminal shows the agent's own window, the terminal used most
+recently (tmux `client_activity`) gets it; the stage then says "open in another terminal". A forgotten terminal left
+on that window does not block the stage.
+
 ## Focus windows and `relayout`
 
 Enter on a row sets the window options `@agent_center_focus` (the pane) and `@agent_center_layout focus`, moves the
