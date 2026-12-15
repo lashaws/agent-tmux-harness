@@ -1,6 +1,9 @@
 # agent-center
 
-One terminal screen for every live Claude session, "waiting on you" first. Python 3, stdlib only.
+One terminal screen for every live Claude session, "waiting on you" first. Every other live tmux pane (Codex, shells,
+scripts) is listed too, in the "OTHER PANES" lane, named by its pane title (or its folder when the title is only the
+host name) and shown with its tmux position; Enter jumps to it and selecting it puts it on the stage like any agent.
+A pane counts as Claude's when a session file names it or its process tree holds a live Claude session. Python 3, stdlib only.
 Copy `config.example.json` to `~/.claude/local/agent-center.json` and edit it (that folder is machine-only and never
 captured by the harness; `AGENT_CENTER_CONFIG` overrides the path). Installed by `terminal-setup.sh` as `~/.local/bin/agent-center`.
 

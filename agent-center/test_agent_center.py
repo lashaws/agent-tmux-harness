@@ -122,6 +122,44 @@ class Fixture(unittest.TestCase):
         (d / f"{sid}.jsonl").write_text("\n".join(lines) + "\n")
 
 
+class TestOtherPanes(Fixture):
+    def pane(self, **kw):
+        return {"window": "@1", "session": "home", "index": "1", "active": False, "window_active": False, "attached": True,
+                "dead": False, "stage": False, "next": "", "window_index": "1", "pid": 0, "command": "zsh",
+                "path": "/tmp/x", "activity": 100, "title": "", **kw}
+
+    def test_every_non_claude_pane_gets_a_row(self):
+        me = os.getpid()
+        session_file(self.main_cfg, me, "s1")  # names pane %5
+        self.transcript(self.main_cfg, "s1")
+        panes = {"%5": self.pane(pid=me),
+                 "%7": self.pane(pid=70, command="codex", title="life-wiki", path=str(Path.home() / "life-wiki"), activity=300),
+                 "%8": self.pane(pid=80, title=ac.HOST, path="/tmp/proj", activity=200, next="ship it"),
+                 "%9": self.pane(pid=90, command="node"),  # its tree holds the live Claude pid: Claude's, not "other"
+                 "%10": self.pane(pid=100, stage=True), "%11": self.pane(pid=110, dead=True),
+                 "%12": self.pane(pid=120, session="command"), "%13": self.pane(pid=130, session="command")}
+        c = self.center({"s1": "⚙ working"}, panes=panes)
+        c.ps_table = lambda: {me: (90, 1.0, 1024), 90: (1, 0.0, 0), 70: (1, 5.0, 2048 * 1024), 71: (70, 5.0, 0)}
+        self.sdir.mkdir()
+        (self.sdir / "loan.json").write_text(json.dumps({"agent": "%13", "stage": "%10", "home_window": "@1", "status": "lent"}))
+        rows = c.tick()["rows"]
+        self.assertEqual([(r["id"], r["lane"]) for r in rows],
+                         [("s1", "working"), ("pane:%13", "other"), ("pane:%8", "other"), ("pane:%7", "other")])
+        cx = rows[3]
+        self.assertEqual((cx["account"], cx["name"], cx["badge"], cx["kind"], cx["pane"], cx["cpu"], cx["rss_mb"]),
+                         ("codex", "life-wiki", "home:1 · ~/life-wiki", "tmux", "%7", 10.0, 2048))
+        self.assertEqual((rows[2]["name"], rows[2]["next"]), ("proj", "ship it"))  # host-name title: the folder instead
+        self.assertEqual(ac.count_line(rows), "⚙ 1")  # other panes never count as waiting or working
+
+    def test_list_panes_parses_the_new_fields(self):
+        line = "%7\t@1\thome\t2\t1\t1\t1\t0\t\tnext: go\t3\t4242\tcodex\t/tmp/a\t1700\ttitle\twith tab"
+        self.patch = __import__("unittest.mock").mock.patch.object(ac, "tmux", lambda *a: line + "\n")
+        with self.patch:
+            p = ac.list_panes()["%7"]
+        self.assertEqual((p["pid"], p["command"], p["path"], p["activity"], p["title"], p["next"]),
+                         (4242, "codex", "/tmp/a", 1700, "title\twith tab", "go"))
+
+
 class TestSessions(Fixture):
     def test_alive_dead_and_missing_status(self):
         me = os.getpid()
@@ -224,7 +262,8 @@ class TestLanes(Fixture):
             "state_of": staticmethod(lambda a: (badges[Path(a).stem], None, "")), "pending_ask": staticmethod(ss.pending_ask)})
         rows = c.tick()["rows"]
         self.assertEqual([(r["id"], r["lane"]) for r in rows],
-                         [("w2", "waiting"), ("w1", "waiting"), ("r1", "ready"), ("k1", "working"), ("i1", "idle")])
+                         [("w2", "waiting"), ("w1", "waiting"), ("r1", "ready"), ("k1", "working"), ("pane:%5", "other"),
+                          ("i1", "idle")])  # no session names pane %5 (tmux=None), so it is an "other" pane
 
     def test_seen_moves_ready_to_idle_and_back(self):
         session_file(self.main_cfg, os.getpid(), "s1", statusUpdatedAt=1000)
