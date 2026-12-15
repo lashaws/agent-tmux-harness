@@ -1174,14 +1174,16 @@ class TestViewedAndBack(Patched):
             def viewed(clients, home="@home"):
                 self.patch_tmux({"display-message": "@cmd\n", "list-clients": clients})
                 return ac.command_viewed(home)
-            self.assertTrue(viewed("command\t@cmd\n"))  # attached, unfocused: still viewed
-            self.assertTrue(viewed("other\t@x\ncommand\t@cmd\n"))
+            self.assertTrue(viewed("5\tcommand\t@cmd\n"))  # attached, unfocused: still viewed
+            self.assertTrue(viewed("5\tother\t@x\n5\tcommand\t@cmd\n"))
             self.assertFalse(viewed(""))  # no client at all
-            self.assertFalse(viewed("other\t@x\n"))  # nobody on command
-            self.assertFalse(viewed("command\t@other\n"))  # on command but not showing the command window
-            self.assertFalse(viewed("command\t@cmd\nother\t@home\n"))  # another client shows the agent's home window
-            self.assertTrue(viewed("command\t@cmd\nother\t@x\n"))
-            self.assertTrue(viewed("command\t@cmd\n", home=None))
+            self.assertFalse(viewed("5\tother\t@x\n"))  # nobody on command
+            self.assertFalse(viewed("5\tcommand\t@other\n"))  # on command but not showing the command window
+            self.assertFalse(viewed("5\tcommand\t@cmd\n9\tother\t@home\n"))  # a terminal on the home window, used later
+            self.assertTrue(viewed("9\tcommand\t@cmd\n5\tother\t@home\n"))  # a stale terminal on the home window
+            self.assertTrue(viewed("5\tcommand\t@cmd\n5\tother\t@home\n"))  # same second: command wins
+            self.assertTrue(viewed("5\tcommand\t@cmd\n9\tother\t@x\n"))
+            self.assertTrue(viewed("5\tcommand\t@cmd\n", home=None))
 
     def test_command_view_state_reasons(self):
         import unittest.mock as mock
@@ -1189,10 +1191,14 @@ class TestViewedAndBack(Patched):
             def state(clients):
                 self.patch_tmux({"display-message": "@cmd\n", "list-clients": clients})
                 return ac.command_view_state("@home")
-            self.assertEqual(state("command\t@cmd\n"), "ok")
+            self.assertEqual(state("5\tcommand\t@cmd\n"), "ok")
             self.assertEqual(state(""), "no command client")
-            self.assertEqual(state("other\t@home\n"), "no command client")  # nobody on command wins
-            self.assertEqual(state("command\t@cmd\nother\t@home\n"), "home shown elsewhere")
+            self.assertEqual(state("9\tother\t@home\n"), "no command client")  # nobody on command wins
+            self.assertEqual(state("5\tcommand\t@cmd\n9\tother\t@home\n"), "home shown elsewhere")
+            self.assertEqual(state("9\tcommand\t@cmd\n5\tother\t@home\n"), "ok")
+            # the newest of several clients counts on each side
+            self.assertEqual(state("3\tcommand\t@cmd\n9\tcommand\t@cmd\n5\tother\t@home\n7\tother\t@home\n"), "ok")
+            self.assertEqual(state("9\tcommand\t@cmd\n5\tother\t@home\n12\tother\t@home\n"), "home shown elsewhere")
 
     def test_refused_stage_text(self):
         row = {"kind": "tmux", "name": "bot", "pane": "%1"}
