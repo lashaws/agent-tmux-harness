@@ -92,6 +92,12 @@ visual_cli="$HOME/.claude/skills/visual/bin/visual"
   accessible descriptions and marks. Keep `data-illustrative` for stand-ins. Give each
   `figure.vz-figure` its matching `data-form` and `figcaption`. Interactive figures also
   use `data-vz`. Give `svg.vz-stage` numeric width and height and a complete static state.
+- **Palette.** A project's brand colors always win: set them as tokens on `:root`. Otherwise
+  the kit has two palettes. **Slate** is the default for diagrams, flows, tables, stats and
+  explainers: neutral grays, blue `--accent` for the one finding, non-blue `--series-2..6` for
+  flows. **Clear** (`<html data-palette="clear">`) is a colorblind-safe set for charts with three
+  or more series. `new` picks Clear when the first form is line, stacked or dumbbell, otherwise
+  Slate. `--palette` or the user naming one overrides it. One page uses one palette.
 - Use kit color tokens and local assets. Use the kit clock for motion. Keep identifiers
   distinct from hex colors. Use HTML tables for word comparisons.
 - Default to native system sans for headings, captions, prose, SVG labels and controls. Give
