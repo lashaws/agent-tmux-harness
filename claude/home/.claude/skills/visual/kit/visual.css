@@ -1,27 +1,46 @@
 /* One editorial headline, measured marks, and a single accent for the finding. */
 /* Unlayered project styles take precedence in either stylesheet order. */
 @layer vz-defaults {
+  /* Palettes (chosen 2026-12-17). Slate is the default: neutral grays, blue accent for the one
+     finding, non-blue hues for flows. Clear (<html data-palette="clear">) is the Okabe-Ito
+     colorblind-safe set, tuned for contrast, for charts with three or more series. Project tokens
+     on :root override both. Every token passes 4.5:1 for text and 3:1 for marks in both modes. */
   :root {
-    --ink: #18232c; --paper: #fbf8f0; --surface: #fffdf8; --muted: #495a65; --rule: #cecfc7;
-    --series-1: #006b61; --series-2: #b84324; --series-3: #12744e;
-    --series-4: #935779; --series-5: #5a93bc; --series-6: #ae3c22;
+    --ink: #18202b; --paper: #f5f6f8; --surface: #ffffff; --muted: #556170; --rule: #d3d9e0;
+    --series-1: #1d5fd6; --series-2: #c2410c; --series-3: #0f766e;
+    --series-4: #7c3aed; --series-5: #a16207; --series-6: #be185d;
     --accent: var(--series-1);
     color-scheme: light;
   }
+  :root[data-palette="clear"] {
+    --ink: #1a1a1e; --paper: #ffffff; --surface: #f7f7f8; --muted: #5c5f66; --rule: #dcdde1;
+    --series-1: #0068a8; --series-2: #c27400; --series-3: #00875f;
+    --series-4: #b4589a; --series-5: #2f8fc4; --series-6: #cc4c00;
+  }
   @media screen and (prefers-color-scheme: dark) {
     :root:not([data-theme="light"]) {
-      --ink: #f3f6f9; --paper: #101b29; --surface: #192a3b; --muted: #acbfd1; --rule: #415569;
-      --series-1: #67f4c1; --series-2: #ffab80; --series-3: #61e7a6;
-      --series-4: #e9a8ca; --series-5: #80bffd; --series-6: #ff9763;
+      --ink: #e8edf3; --paper: #0f1318; --surface: #181d25; --muted: #9ba7b6; --rule: #2e3742;
+      --series-1: #5b9dff; --series-2: #fb923c; --series-3: #2dd4bf;
+      --series-4: #b197fc; --series-5: #facc15; --series-6: #f472b6;
       color-scheme: dark;
+    }
+    :root[data-palette="clear"]:not([data-theme="light"]) {
+      --ink: #eeeef0; --paper: #121316; --surface: #1c1d21; --muted: #a3a5ab; --rule: #33353b;
+      --series-1: #5bb6f0; --series-2: #f2a93b; --series-3: #2ec79a;
+      --series-4: #e08cc6; --series-5: #9fd3f5; --series-6: #ff7f3f;
     }
   }
   @media screen {
     :root[data-theme="dark"] {
-      --ink: #f3f6f9; --paper: #101b29; --surface: #192a3b; --muted: #acbfd1; --rule: #415569;
-      --series-1: #67f4c1; --series-2: #ffab80; --series-3: #61e7a6;
-      --series-4: #e9a8ca; --series-5: #80bffd; --series-6: #ff9763;
+      --ink: #e8edf3; --paper: #0f1318; --surface: #181d25; --muted: #9ba7b6; --rule: #2e3742;
+      --series-1: #5b9dff; --series-2: #fb923c; --series-3: #2dd4bf;
+      --series-4: #b197fc; --series-5: #facc15; --series-6: #f472b6;
       color-scheme: dark;
+    }
+    :root[data-palette="clear"][data-theme="dark"] {
+      --ink: #eeeef0; --paper: #121316; --surface: #1c1d21; --muted: #a3a5ab; --rule: #33353b;
+      --series-1: #5bb6f0; --series-2: #f2a93b; --series-3: #2ec79a;
+      --series-4: #e08cc6; --series-5: #9fd3f5; --series-6: #ff7f3f;
     }
   }
 

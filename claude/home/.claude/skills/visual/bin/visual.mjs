@@ -6,7 +6,7 @@ import { runLook } from './lib/look.mjs';
 import { runNew } from './lib/new.mjs';
 
 const USAGE = `usage:
-  visual new <name> --form table|timeline|bar|stacked|line|dumbbell|diagram|stat|player|stepper|layers|lab|reveal[,more] [--dir D]
+  visual new <name> --form table|timeline|bar|stacked|line|dumbbell|diagram|stat|player|stepper|layers|lab|reveal[,more] [--palette slate|clear] [--dir D]
   visual check <page.html> [--share] [--no-print]
   visual look <page.html> [--states] [--pdf] [--out DIR]
   visual build <page.html> [--pdf] [--png] [--gif] [--mp4] [--width 800] [--out DIR]
@@ -15,7 +15,7 @@ Build writes offline HTML. --png adds one image per figure. --gif and --mp4 incl
 --share is the compatibility bundle with PDF and available animation formats.`;
 
 const commands = {
-  new: [runNew, ['form', 'pattern', 'dir'], []],
+  new: [runNew, ['form', 'pattern', 'palette', 'dir'], []],
   check: [runCheck, [], ['share', 'no-print']],
   look: [runLook, ['out'], ['states', 'pdf']],
   build: [runBuild, ['width', 'out'], ['share', 'no-anim', 'gif', 'mp4', 'pdf', 'png']],
