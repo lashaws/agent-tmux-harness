@@ -101,18 +101,52 @@ func since(_ t: CGEventType) -> Double { CGEventSource.secondsSinceLastEventType
 
 // The app whose window was under the pointer at each click, read the moment the click happens
 // (before any activation reorders windows). Mouse monitoring needs no macOS permission.
+// The Dock also keeps an invisible window over the whole screen, above every app (seen on macOS 27,
+// 2026-12-22), so "topmost window under the pointer" named the Dock for every click. That window
+// counts as the Dock only where the Dock bar is; anywhere else, look at the window beneath it.
+// (Mission Control draws more Dock windows under it, so clicks there still count as the Dock.)
+func onDockBar(_ pt: CGPoint, screen r: CGRect) -> Bool {
+  let d = UserDefaults(suiteName: "com.apple.dock")
+  let tile = max(d?.double(forKey: "tilesize") ?? 0, 48)  // unset means the system default size
+  let big = d?.bool(forKey: "magnification") == true ? max(d?.double(forKey: "largesize") ?? 0, tile) : tile
+  let depth = CGFloat(big + 30)  // tile plus the bar's padding and gap from the screen edge
+  switch d?.string(forKey: "orientation") ?? "bottom" {
+  case "left": return pt.x < r.minX + depth
+  case "right": return pt.x > r.maxX - depth
+  default: return pt.y > r.maxY - depth  // CGWindow coordinates: y grows downward
+  }
+}
+func isDockOverlay(_ r: CGRect, _ owner: String) -> Bool {
+  guard owner == "Dock" else { return false }
+  var n: UInt32 = 0; var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+  guard CGGetActiveDisplayList(16, &ids, &n) == .success else { return false }
+  return ids.prefix(Int(n)).contains { CGDisplayBounds($0) == r }
+}
 var lastClick: (at: Date, ownerPid: pid_t, owner: String)? = nil
 func windowOwner(at pt: CGPoint) -> (pid_t, String)? {
   guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
           as? [[String: Any]] else { return nil }
+  var skippedOverlay = false
   for w in list {  // front to back
     guard let b = w[kCGWindowBounds as String] as? [String: CGFloat],
           let r = CGRect(dictionaryRepresentation: b as CFDictionary), r.contains(pt),
           (w[kCGWindowAlpha as String] as? Double ?? 1) > 0,
           let pid = w[kCGWindowOwnerPID as String] as? pid_t else { continue }
-    return (pid, w[kCGWindowOwnerName as String] as? String ?? "?")
+    let owner = w[kCGWindowOwnerName as String] as? String ?? "?"
+    if !skippedOverlay, isDockOverlay(r, owner), !onDockBar(pt, screen: r) { skippedOverlay = true; continue }
+    return (pid, owner)
   }
-  return nil
+  // No window there: the bare desktop, which belongs to Finder (its window is excluded above).
+  guard let f = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first else { return nil }
+  return (f.processIdentifier, "Finder")
+}
+// `focus-guard-bin --owner-at x y`: print which app a click there would count for, and exit.
+if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "--owner-at",
+   let x = Double(CommandLine.arguments[2]), let y = Double(CommandLine.arguments[3]) {
+  print(windowOwner(at: CGPoint(x: x, y: y)).map { "\($0.1) \($0.0)" } ?? "none"); exit(0)
+}
+if CommandLine.arguments.count > 1 {
+  FileHandle.standardError.write("focus-guard-bin: bad arguments; usage: focus-guard-bin [--owner-at x y]\n".data(using: .utf8)!); exit(2)
 }
 let clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { _ in
   guard let pt = CGEvent(source: nil)?.location, let (pid, owner) = windowOwner(at: pt) else { return }
