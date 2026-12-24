@@ -8,18 +8,37 @@
 # account must run with CLAUDE_CONFIG_DIR UNSET (its login lives in the default Keychain
 # item); other accounts share ~/.claude's harness through symlinks. Launchd/cron automation
 # never sources .zshrc and keeps using ~/.claude.
+# Per-account settings: if ~/.claude/local/account-settings/<account>.json exists (account name
+# from accounts.tsv), sessions on that account load it with --settings, on top of the shared
+# settings.json. Management subcommands (auth, plugin, mcp, ...) don't take it.
+_claude_account_settings() {  # $1 = config dir ("" = default); sets reply=(--settings file) or ()
+  reply=()
+  case "$2" in
+    accept-program|agents|attach|auth|auto-mode|doctor|gateway|import|install|kill|logs|mcp|plugin|plugins|purge|respawn|rm|setup-token|stop|ultrareview|update|upgrade) return 0 ;;
+  esac
+  local name
+  name=$(CLAUDE_CONFIG_DIR="${1:-$HOME/.claude}" "$HOME/.claude/bin/claude-account" current) || {
+    print -u2 "claude: account lookup failed for config dir ${1:-$HOME/.claude}"; return 1; }
+  local file="$HOME/.claude/local/account-settings/$name.json"
+  [[ -n "$name" && -f "$file" ]] && reply=(--settings "$file")
+  return 0
+}
 claude() {
+  local -a reply
   if [[ -n "$CLAUDE_CONFIG_DIR" ]]; then
-    command claude "$@"
+    _claude_account_settings "$CLAUDE_CONFIG_DIR" "$1" || return 1
+    command claude "${reply[@]}" "$@"
   elif [[ "$PWD" == "$HOME/work"(|/*) ]]; then
-    CLAUDE_CONFIG_DIR="$HOME/.claude-work" command claude "$@"
+    _claude_account_settings "$HOME/.claude-work" "$1" || return 1
+    CLAUDE_CONFIG_DIR="$HOME/.claude-work" command claude "${reply[@]}" "$@"
   else
     local dir
     dir=$("$HOME/.claude/bin/claude-account" pick)
+    _claude_account_settings "$dir" "$1" || return 1
     if [[ -n "$dir" ]]; then
-      CLAUDE_CONFIG_DIR="$dir" command claude "$@"
+      CLAUDE_CONFIG_DIR="$dir" command claude "${reply[@]}" "$@"
     else
-      command claude "$@"
+      command claude "${reply[@]}" "$@"
     fi
   fi
 }

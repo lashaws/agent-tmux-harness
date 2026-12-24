@@ -3,6 +3,7 @@ import io
 import importlib.util
 import json
 import os
+import subprocess
 import tempfile
 import time
 import unittest
@@ -31,7 +32,7 @@ def make(steps, max_running=6, gates=None):
 
 
 def step(n, *blockers, touches=None):
-    st = {"prompt": f"prompts/{n}.txt", "blocked_by": list(blockers)}
+    st = {"prompt": f"prompts/{n}.txt", "blocked_by": list(blockers), "model": "sonnet"}
     if touches is not None:
         st["touches"] = touches
     return st
@@ -196,8 +197,8 @@ class FleetTest(unittest.TestCase):
         m, s = self.fleet({"a": step("a"), "b": step("b"), "c": step("c")}, running="abc")
         self.patches["waiting_names"].stop()
         tokens = {"a": "👤 waiting on you", "b": "⚙ working", "c": "👤 x"}
-        with mock.patch.object(fleet, "session_file", side_effect=lambda n: {"sessionId": n} if n != "c" else None), \
-             mock.patch.object(fleet, "session_state", side_effect=lambda sid: tokens[sid]):
+        with mock.patch.object(fleet, "session_file", side_effect=lambda n, cfg: {"sessionId": n} if n != "c" else None), \
+             mock.patch.object(fleet, "session_state", side_effect=lambda sid, cfg: tokens[sid]):
             self.assertEqual(fleet.waiting_names(m, s), ["a"])
 
     def test_machine_load_and_memory(self):
@@ -375,7 +376,7 @@ def edge(n, why="needs their code"):
 
 
 def wstep(n, blocked=(), after=()):
-    return {"prompt": f"prompts/{n}.txt", "blocked_by": list(blocked), "merge_after": list(after)}
+    return {"prompt": f"prompts/{n}.txt", "blocked_by": list(blocked), "merge_after": list(after), "model": "sonnet"}
 
 
 class MergedLintTest(unittest.TestCase):
@@ -745,6 +746,382 @@ class BacklogTest(unittest.TestCase):
         self.path.unlink()
         with self.assertRaises(fleet.FleetError):
             fleet.backlog(self.m)
+
+
+class ModelTest(unittest.TestCase):
+    def setUp(self):
+        fleet.log = lambda msg: None
+
+    def pane_cmd(self, st):
+        m = fleet.load_manifest(make({"a": st}))
+        calls = []
+        def fake_run(a, cwd=None, env=None):
+            calls.append(a)
+            return "1" if a[:2] == ["tmux", "display"] else "%7"
+        with mock.patch.object(fleet, "run", side_effect=fake_run), \
+             mock.patch.object(fleet, "relayout"), \
+             mock.patch.object(fleet.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="1")):
+            fleet.open_pane(m, "a", Path("/x/a.txt"))
+        return next(c for c in calls if "split-window" in c)[-1]
+
+    def test_model_reaches_claude_command(self):
+        self.assertIn("claude --worktree a -n a --model haiku --autocompact 200k", self.pane_cmd({**step("a"), "model": "haiku"}))
+
+    def test_autocompact_step_beats_manifest_beats_default(self):
+        self.assertIn('-n a --model sonnet --autocompact 200k "$(cat', self.pane_cmd(step("a")))
+        self.assertIn("--autocompact auto ", self.pane_cmd({**step("a"), "autocompact": "auto"}))
+        man = {"autocompact": "300k", "steps": {"a": {}, "b": {"autocompact": "150k"}}}
+        self.assertEqual([fleet.autocompact(man, n) for n in "ab"], ["300k", "150k"])
+
+    def test_resume_keeps_model_and_autocompact(self):
+        m = fleet.load_manifest(make({"a": {**step("a"), "model": "sonnet", "autocompact": "250k"}}))
+        with mock.patch.object(fleet, "newest_session_id", return_value="sid"):
+            self.assertTrue(fleet.resume_command(m, "a").endswith("claude --resume sid -n a --model sonnet --autocompact 250k"))
+
+    def test_lint_rejects_bad_autocompact(self):
+        for bad in ("50k", "200", 200000, "200k; rm x", None):
+            with self.assertRaisesRegex(fleet.FleetError, "autocompact"):
+                fleet.lint(make({"a": {**step("a"), "autocompact": bad}}))
+        fleet.lint(make({"a": {**step("a"), "autocompact": "100k"}, "b": step("b")}))
+
+    def test_lint_and_merge_refuse_a_step_without_model(self):
+        bare = {k: v for k, v in step("b").items() if k != "model"}
+        p = make({"a": step("a"), "b": bare})
+        with self.assertRaisesRegex(fleet.FleetError, "b: no model"):
+            fleet.lint(p)
+        with mock.patch.object(fleet, "merged") as mg:
+            with self.assertRaisesRegex(fleet.FleetError, "nothing changed.*\n.*b: no model"):
+                fleet.main(["merged", str(p), "a", "5"])
+            mg.assert_not_called()
+            fleet.main(["merged", str(p), "a", "5", "--legacy-ok"])
+            mg.assert_called_once()
+
+    def test_no_model_leaves_default(self):
+        cmd = self.pane_cmd({k: v for k, v in step("a").items() if k != "model"})
+        self.assertNotIn("--model", cmd)
+        self.assertIn("claude --worktree a", cmd)
+
+    def test_lint_rejects_unknown_model(self):
+        probs = fleet.lint_problems({"a": {**step("a"), "model": "gpt"}})
+        self.assertTrue(any("model 'gpt'" in x for x in probs), probs)
+        self.assertEqual(fleet.lint_problems({"a": {**step("a"), "model": "sonnet"}}), [])
+
+
+def make_manifest(extra, steps):
+    p = make(steps)
+    man = json.loads(p.read_text())
+    man.update(extra)
+    p.write_text(json.dumps(man))
+    return p
+
+
+def sstep(n, repo="app", bead="lw-1", **kw):
+    return {**wstep(n, **kw), "repo": repo, "bead": bead}
+
+
+BEAD_OK = json.dumps([{"id": "lw-1", "status": "closed", "close_reason": "Merged abcdef123456 to app main"}])
+BEAD_OPEN = json.dumps([{"id": "lw-1", "status": "open"}])
+
+
+class PersonalModeTest(unittest.TestCase):
+    def setUp(self):
+        fleet.log = lambda msg: None
+        self.addCleanup(mock.patch.stopall)
+        for name, rv in (("usage_windows", OK_USAGE), ("waiting_names", []), ("machine_load", (0.1, 8.0)), ("ls_files", [])):
+            mock.patch.object(fleet, name, return_value=rv).start()
+        mock.patch.object(fleet, "check_pane", return_value=None).start()
+
+    def ship(self, steps=None, **extra):
+        steps = steps or {"a": sstep("a")}
+        m = fleet.load_manifest(make_manifest({"merge_check": "ship", **extra}, steps))
+        return m, fleet.load_state(m)
+
+    def stub(self, ancestor=True, bead=BEAD_OK):
+        calls = []
+
+        def fake_run(a, cwd=None, env=None):
+            calls.append((a, cwd))
+            if a[0] == "bd":
+                if isinstance(bead, Exception):
+                    raise bead
+                return bead
+            return ""
+        self.calls = calls
+        self.anc = mock.Mock(return_value=ancestor)
+        return (mock.patch.object(fleet, "run", side_effect=fake_run),
+                mock.patch.object(fleet, "is_ancestor", self.anc))
+
+    def pane_cmd(self, m):
+        calls = []
+
+        def fake_run(a, cwd=None, env=None):
+            calls.append(a)
+            return "1" if a[:2] == ["tmux", "display"] else "%7"
+        with mock.patch.object(fleet, "run", side_effect=fake_run), mock.patch.object(fleet, "relayout"), \
+             mock.patch.object(fleet.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="1")):
+            fleet.open_pane(m, "a", Path("/x/a.txt"))
+        return next(c for c in calls if "split-window" in c)
+
+    def test_defaults_unchanged(self):
+        m = fleet.load_manifest(make({"a": step("a")}))
+        self.assertEqual((m["_cfg"], m["_ship"], m["_worktree"]), (Path.home() / ".claude-work", False, True))
+        cmd = self.pane_cmd(m)[-1]
+        self.assertIn("export CLAUDE_CONFIG_DIR=$HOME/.claude-work; claude --worktree a -n a", cmd)
+
+    def test_config_dir_in_pane_env_and_resume(self):
+        m = fleet.load_manifest(make_manifest({"config_dir": "~/.claude-personal"}, {"a": step("a")}))
+        self.assertEqual(m["_cfg"], Path.home() / ".claude-personal")
+        self.assertIn("CLAUDE_CONFIG_DIR=$HOME/.claude-personal;", self.pane_cmd(m)[-1])
+        with mock.patch.object(fleet, "newest_session_id", return_value="sid") as nsi:
+            self.assertIn("CLAUDE_CONFIG_DIR=$HOME/.claude-personal claude --resume sid", fleet.resume_command(m, "a"))
+        nsi.assert_called_with("a", m["_cfg"], True)
+
+    def test_config_dir_used_by_usage_gate(self):
+        m = fleet.load_manifest(make_manifest({"config_dir": "~/.claude-personal"}, {"a": step("a")}))
+        fleet.usage_windows.return_value = OK_USAGE
+        fleet.evaluate(m, fleet.load_state(m))
+        fleet.usage_windows.assert_called_once_with(Path.home() / ".claude-personal")
+
+    def test_config_dir_used_by_account_and_sessions(self):
+        cfg = Path(tempfile.mkdtemp())
+        ca = mock.Mock()
+        ca.accounts.return_value = []
+        ca.current_name.return_value = "personal"
+        ca.usage.return_value = {"x": 1}
+        ca.windows.return_value = OK_USAGE
+        mock.patch.stopall()
+        with mock.patch.object(fleet, "load_ca", return_value=ca):
+            self.assertEqual(fleet.usage_windows(cfg), OK_USAGE)
+            self.assertEqual(os.environ["CLAUDE_CONFIG_DIR"], str(cfg))
+        (cfg / "sessions").mkdir()
+        (cfg / "sessions" / "1.json").write_text(json.dumps({"name": "a", "sessionId": "s1", "pid": os.getpid()}))
+        self.assertEqual(fleet.session_file("a", cfg)["sessionId"], "s1")
+        self.assertIsNone(fleet.session_file("a", Path(tempfile.mkdtemp())))
+
+    def test_config_dir_needing_quoting_is_rejected(self):
+        for bad in ("~/my dir", "~/it's", "/tmp/a;b"):
+            p = make_manifest({"config_dir": bad}, {"a": step("a")})
+            with self.assertRaisesRegex(fleet.FleetError, "needs shell quoting"):
+                fleet.lint(p)
+            with self.assertRaisesRegex(fleet.FleetError, "needs shell quoting"):
+                fleet.load_manifest(p)
+        fleet.lint(make_manifest({"config_dir": "~/.claude-personal"}, {"a": step("a")}))
+
+    def test_release_refuses_live_pane_without_session_record(self):
+        # Only in worktree:false mode, where sessions are found by name; default fleets release as before.
+        m = fleet.load_manifest(make_manifest({"worktree": False}, {"a": step("a")}))
+        s = fleet.load_state(m)
+        s["a"].update(state="running", pane="%1")
+        with mock.patch.object(fleet, "run", return_value=json.dumps({"state": "MERGED"})), \
+             mock.patch.object(fleet, "session_file", return_value=None), \
+             mock.patch.object(fleet, "pane_alive", return_value=True):
+            with self.assertRaisesRegex(fleet.FleetError, "a has a live pane %1 but no live session record"):
+                fleet.release(m, s, "a", [5])
+        self.assertEqual(s["a"]["state"], "running")
+
+    def test_waiting_names_warns_when_session_record_missing(self):
+        mock.patch.stopall()
+        msgs = []
+        fleet.log = msgs.append
+        m = fleet.load_manifest(make({"a": step("a")}))
+        s = fleet.load_state(m)
+        s["a"]["state"] = "running"
+        with mock.patch.object(fleet, "session_file", return_value=None):
+            self.assertEqual(fleet.waiting_names(m, s), [])
+        self.assertTrue(any("WARNING" in x for x in msgs), msgs)
+
+    def test_session_file_prefers_newest_named_record(self):
+        cfg = Path(tempfile.mkdtemp())
+        sdir = cfg.joinpath("sessions")
+        sdir.mkdir()
+        for i, (n, sid) in enumerate((("a", "old"), ("a", "new"), ("b", "other"))):
+            sdir.joinpath(f"{i}.json").write_text(json.dumps({"name": n, "nameSource": "x", "sessionId": sid, "pid": os.getpid()}))
+            time.sleep(0.02)
+        self.assertEqual(fleet.session_file("a", cfg)["sessionId"], "new")
+
+    def test_worktree_false_pane_command(self):
+        m = fleet.load_manifest(make_manifest({"worktree": False}, {"a": step("a")}))
+        args = self.pane_cmd(m)
+        self.assertIn("claude -n a", args[-1])
+        self.assertNotIn("--worktree", args[-1])
+        self.assertEqual(args[args.index("-c") + 1], str(m["_repo"]))
+
+    def test_worktree_false_finds_session_by_name(self):
+        cfg = Path(tempfile.mkdtemp())
+        (cfg / "sessions").mkdir()
+        (cfg / "sessions" / "1.json").write_text(json.dumps({"name": "a", "sessionId": "old", "pid": 1}))
+        time.sleep(0.02)
+        (cfg / "sessions" / "2.json").write_text(json.dumps({"name": "a", "sessionId": "new", "pid": 2, "cwd": "/wt/a"}))
+        (cfg / "sessions" / "3.json").write_text(json.dumps({"name": "b", "sessionId": "other", "pid": 3}))
+        self.assertEqual(fleet.newest_session_id("a", cfg, worktree=False), "new")
+        self.assertIsNone(fleet.newest_session_id("zzz", cfg, worktree=False))
+        m = fleet.load_manifest(make_manifest({"worktree": False, "config_dir": str(cfg)}, {"a": step("a")}))
+        cmd = fleet.resume_command(m, "a")
+        self.assertTrue(cmd.startswith("cd /wt/a && "), cmd)
+        self.assertIn("claude --resume new -n a", cmd)
+
+    def test_ship_merged_true(self):
+        m, s = self.ship()
+        r, a = self.stub()
+        with r, a, mock.patch.object(fleet, "open_pane", return_value="%2"):
+            fleet.merged(m, s, "a", ["abcdef123456"])
+        self.assertEqual((s["a"]["state"], s["a"]["prs"]), ("merged", ["abcdef123456"]))
+        self.assertIn((["bd", "show", "lw-1", "--json"], fleet.BD_CWD), self.calls)
+        self.anc.assert_called_once_with(m["_repo"] / "app", "abcdef123456")
+
+    def test_ship_merged_refuses_sha_not_on_main(self):
+        m, s = self.ship()
+        r, a = self.stub(ancestor=False)
+        with r, a, self.assertRaisesRegex(fleet.FleetError, "not on main"):
+            fleet.merged(m, s, "a", ["abcdef123456"])
+        self.assertEqual(s["a"]["state"], "pending")
+
+    def test_ship_merged_refuses_open_or_unmerged_bead(self):
+        m, s = self.ship()
+        for bead in (BEAD_OPEN, json.dumps([{"status": "closed", "close_reason": "wontfix"}])):
+            r, a = self.stub(bead=bead)
+            with r, a, self.assertRaisesRegex(fleet.FleetError, "not closed with"):
+                fleet.merged(m, s, "a", ["abcdef123456"])
+        self.assertEqual(s["a"]["state"], "pending")
+
+    def test_ship_bd_failure_is_an_error(self):
+        m, s = self.ship()
+        r, a = self.stub(bead=fleet.FleetError("bd show exited 1: no database"))
+        with r, a, self.assertRaisesRegex(fleet.FleetError, "no database"):
+            fleet.merged(m, s, "a", ["abcdef123456"])
+        r, a = self.stub(bead="[]")
+        with r, a, self.assertRaisesRegex(fleet.FleetError, "unexpected shape"):
+            fleet.merged(m, s, "a", ["abcdef123456"])
+
+    def test_is_ancestor_git_failure_is_an_error(self):
+        with mock.patch.object(fleet.subprocess, "run", return_value=mock.Mock(returncode=128, stderr="bad object")):
+            with self.assertRaisesRegex(fleet.FleetError, "bad object"):
+                fleet.is_ancestor(Path("/r"), "abc1234")
+        with mock.patch.object(fleet.subprocess, "run", return_value=mock.Mock(returncode=1, stderr="")):
+            self.assertFalse(fleet.is_ancestor(Path("/r"), "abc1234"))
+
+    def test_ship_release_skips_tidy_kills_pane_and_unblocks(self):
+        m, s = self.ship({"a": sstep("a"), "b": sstep("b", bead="lw-2", blocked=["a"])})
+        s["a"].update(state="running", pane="%1")
+        r, a = self.stub()
+        with r, a, mock.patch.object(fleet, "session_file", return_value={"sessionId": "x"}), \
+             mock.patch.object(fleet, "session_state", return_value="working"), \
+             mock.patch.object(fleet, "pane_alive", return_value=True), mock.patch.object(fleet, "relayout"), \
+             mock.patch.object(fleet, "open_pane", return_value="%2"):
+            opened = fleet.release(m, s, "a", ["abcdef123456"])
+        self.assertEqual(opened, ["b"])
+        self.assertEqual(s["a"]["state"], "released")
+        self.assertIn(["tmux", "kill-pane", "-t", "%1"], [c[0] for c in self.calls])
+        self.assertFalse(any("git-tidy" in " ".join(c[0]) for c in self.calls))
+
+    def test_ship_release_refuses_waiting_on_lashaw(self):
+        m, s = self.ship()
+        r, a = self.stub()
+        with r, a, mock.patch.object(fleet, "session_file", return_value={"sessionId": "x"}), \
+             mock.patch.object(fleet, "session_state", return_value="👤 waiting"):
+            with self.assertRaisesRegex(fleet.FleetError, "waiting on Lashaw"):
+                fleet.release(m, s, "a", ["abcdef123456"])
+        self.assertEqual(s["a"]["state"], "pending")
+
+    def test_gh_release_still_tidies(self):
+        m = fleet.load_manifest(make({"a": step("a")}))
+        s = fleet.load_state(m)
+        calls = []
+
+        def fake_run(a, cwd=None, env=None):
+            calls.append(a)
+            return json.dumps({"state": "MERGED"}) if a[0] == "gh" else ""
+        with mock.patch.object(fleet, "run", side_effect=fake_run), mock.patch.object(fleet, "session_file", return_value=None):
+            fleet.release(m, s, "a", [5])
+        self.assertIn(["bash", "scripts/git-tidy.sh"], calls)
+
+    def test_ship_main_args_are_shas(self):
+        m, _ = self.ship()
+        self.assertTrue(fleet.refs_ok(m, ["abcdef123456"]))
+        self.assertFalse(fleet.refs_ok(m, ["12"]))
+        self.assertFalse(fleet.refs_ok(m, ["main"]))
+        g = fleet.load_manifest(make({"a": step("a")}))
+        self.assertEqual(fleet.parse_refs(g, ["5"]), [5])
+        self.assertFalse(fleet.refs_ok(g, ["abcdef1"]))
+
+    def test_lint_rejects_bad_merge_check(self):
+        p = make_manifest({"merge_check": "svn"}, {"a": step("a")})
+        with self.assertRaisesRegex(fleet.FleetError, "merge_check 'svn'"):
+            fleet.lint(p)
+        with self.assertRaisesRegex(fleet.FleetError, "merge_check 'svn'"):
+            fleet.load_manifest(p)
+
+    def test_lint_ship_needs_repo_and_bead(self):
+        p = make_manifest({"merge_check": "ship"}, {"a": wstep("a"), "b": {**wstep("b"), "repo": "app"}})
+        with self.assertRaises(fleet.FleetError) as c:
+            fleet.lint(p)
+        msg = str(c.exception)
+        self.assertIn("a: merge_check ship needs a `repo`", msg)
+        self.assertIn("a: merge_check ship needs a `bead`", msg)
+        self.assertIn("b: merge_check ship needs a `bead`", msg)
+        self.assertNotIn("b: merge_check ship needs a `repo`", msg)
+        fleet.lint(make_manifest({"merge_check": "ship"}, {"a": sstep("a")}))
+        fleet.lint(make({"a": step("a")}))  # gh mode needs neither
+
+    def test_lint_rejects_non_bool_worktree(self):
+        with self.assertRaisesRegex(fleet.FleetError, "worktree"):
+            fleet.lint(make_manifest({"worktree": "no"}, {"a": step("a")}))
+
+    def test_ship_merge_after_line(self):
+        m, _ = self.ship({"a": sstep("a", bead="lw-1"), "b": sstep("b", bead="lw-2", after=[edge("a")])})
+        self.assertEqual(fleet.compose_prompt(m, "b"),
+                         "do b\n\nRun `ship` only after these steps have merged: a (lw-1) "
+                         "(check with `bd show <bead>`: closed with \"Merged\").\n")
+
+    def test_status_shows_shas_bare_and_prs_with_hash(self):
+        m, s = self.ship()
+        s["a"]["prs"] = ["abcdef123456"]
+        with mock.patch("sys.stdout", new=io.StringIO()) as out:
+            fleet.status(m, s)
+        self.assertIn("abcdef123456", out.getvalue())
+        self.assertNotIn("#abcdef", out.getvalue())
+
+
+class LsFilesTest(unittest.TestCase):
+    def git(self, d, *a):
+        subprocess.run(["git", "-C", str(d), *a], check=True, capture_output=True)
+
+    def repo(self, d, files):
+        d.mkdir(exist_ok=True)
+        self.git(d, "init", "-q")
+        for f in files:
+            (d / f).parent.mkdir(parents=True, exist_ok=True)
+            (d / f).write_text("x")
+        self.git(d, "add", ".")
+
+    def test_git_repo_lists_its_files(self):
+        d = Path(tempfile.mkdtemp())
+        self.repo(d, ["a/x.py"])
+        self.assertEqual(fleet.ls_files(d), ["a/x.py"])
+
+    def test_non_git_parent_lists_children_prefixed(self):
+        d = Path(tempfile.mkdtemp())
+        self.repo(d / "app", ["core/x.py", "README"])
+        self.repo(d / "wiki", ["p.md"])
+        (d / "tools").mkdir()
+        (d / "tools" / "t.py").write_text("x")  # not a repo: ignored
+        files = fleet.ls_files(d)
+        self.assertEqual(sorted(files), ["app/README", "app/core/x.py", "wiki/p.md"])
+        self.assertEqual(fleet.expand(["app/core/**"], files), {"app/core/x.py"})
+
+    def test_non_git_without_repos_is_an_error(self):
+        with self.assertRaisesRegex(fleet.FleetError, "not a git work tree"):
+            fleet.ls_files(Path(tempfile.mkdtemp()))
+
+
+class DefaultAccountTest(unittest.TestCase):
+    def test_default_dir_unsets_the_variable(self):
+        self.assertEqual(fleet.cfg_env_stmt(Path.home() / ".claude"), "unset CLAUDE_CONFIG_DIR")
+        self.assertTrue(fleet.cfg_default("~/.claude"))
+
+    def test_other_dirs_export_it(self):
+        self.assertEqual(fleet.cfg_env_stmt(Path.home() / ".claude-work"), "export CLAUDE_CONFIG_DIR=$HOME/.claude-work")
+        self.assertFalse(fleet.cfg_default(Path.home() / ".claude-qt2"))
 
 
 if __name__ == "__main__":

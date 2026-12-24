@@ -7,14 +7,14 @@
                                              blockers are all merged/released and that passes the
                                              launch checks (below). --dry-run also prints the last
                                              15 lines of the first composed prompt.
-  fleet merged  <manifest> <name> <pr>...    verify each PR is MERGED, mark the step `merged` (this
+  fleet merged  <manifest> <name> <pr|sha>... verify each PR is MERGED (merge_check "ship": each sha is on main and the bead is closed "Merged"), mark the step `merged` (this
                                              unblocks its dependents), keep its pane and worktree,
                                              record the PRs, then launch whatever is now unblocked
   fleet lint    <manifest>                   exit 1 on a blocked_by edge without a why, an unknown
                                              step or a cycle; prints the critical path (the longest
                                              chain of blocked_by edges: what serializes)
-  fleet release <manifest> <name> <pr>... [--no-pr]
-                                             verify each PR is MERGED, refuse if the session waits
+  fleet release <manifest> <name> <pr|sha>... [--no-pr]
+                                             verify as `merged` does, refuse if the session waits
                                              on Lashaw (👤), kill its pane, git-tidy, mark released,
                                              then launch whatever is now unblocked (works on a
                                              step already marked merged)
@@ -41,18 +41,46 @@ Manifest (manifest.json; prompts/ beside it):
    "steps": {"<name>": {"prompt": "prompts/<name>.txt",
                         "blocked_by": [{"step": "<name>", "why": "<what code of theirs this needs>"}],
                         "merge_after": [{"step": "<name>", "why": "<why its merge must come first>"}],
-                        "touches": ["apps/web/**", "packages/db/*"]}}}
+                        "touches": ["apps/web/**", "packages/db/*"],
+                        "model": "sonnet"}}}
+A step's `model` (haiku|sonnet|opus) becomes the pane's `claude --model`. Lint fails a step without one, and
+`merged` and `release` refuse while a pending step has none; --legacy-ok allows it (the pane then runs the account default).
+`autocompact` (top level, or per step to override it) is the pane's `claude --autocompact`: a size from "100k" to
+"999k", or "auto" for Claude Code's own default. Unset, it is "200k". The value used is saved in the state file.
+Both flags are passed again when a dead step is resumed.
 A `blocked_by` entry may also be a bare step name (legacy; lint fails it, `launch --legacy-ok` allows it).
 `blocked_by` holds the step back until the blocker is merged or released. `merge_after` does not hold
 it: the step builds at once and its prompt says to queue its PRs only after those steps merged.
 `max_running` and `gates` are optional (defaults shown; max_running defaults to 8). An unknown key
 under `gates` is an error.
 
+Personal mode (optional top-level keys; the defaults keep a work fleet exactly as above):
+  "config_dir": "~/.claude-work"   ~ is expanded. The panes' CLAUDE_CONFIG_DIR, the usage-gate account, and the
+                                   session lookups (waiting state, --resume) all use this dir.
+  "merge_check": "gh" | "ship"     "gh": `merged`/`release` take PR numbers and check them with gh in GH_REPO.
+                                   "ship": they take commit shas (hex, 7+ chars) and check each is an ancestor of
+                                   `main` in <repo>/<step.repo> (git merge-base --is-ancestor) AND that the step's
+                                   bead is closed with a close reason starting "Merged" (`bd show <bead> --json`,
+                                   run in ~/life-wiki/wiki). A failing git or bd is an error, never "not merged".
+                                   The shas are recorded where PR numbers are. Lint rejects any other value, and in
+                                   ship mode a step without `repo` (subfolder of the manifest repo, e.g. "app")
+                                   or `bead`. `release` then skips the git-tidy worktree step (ship removes merged
+                                   worktrees itself); it still kills the pane, refuses if waiting on Lashaw, marks
+                                   released and launches what is unblocked. The merge_after line of a prompt reads
+                                   "Run `ship` only after these steps have merged: <step> (<bead>), ... (check with
+                                   `bd show <bead>`: closed with "Merged")."
+  "worktree": true | false         false: the pane starts in the manifest repo with no `claude --worktree <name>`
+                                   (`-n <name>` stays; the step runs `ship start <bead>` itself). Sessions are then
+                                   found by name in <config_dir>/sessions/*.json, not by a worktree-path glob.
+`touches` globs expand against `git ls-files` of the manifest repo; when that repo is not a git work tree (a parent
+folder of repos), they expand against each immediate child that is a git work tree, prefixed "<child>/":
+"app/core/**".
+
 Launch checks: a pending step with every blocker merged or released opens only if all pass, evaluated in this
 order; `held <name>: <reason>` names the first that fails.
   1 ceiling  running steps < max_running (hard cap)
   2 usage    5h used < gates.usage_5h and 7d used < gates.usage_7d for the account of the config
-             dir the panes run under (~/.claude-work), read from claude-account's usage records.
+             dir the panes run under (`config_dir`, default ~/.claude-work), read from claude-account's usage records.
              Unreadable usage is an error (exit 1), never 0%.
   3 waiting  running steps whose session-state starts with 👤 < gates.max_waiting
   4 machine  1-min load / CPUs <= gates.load_per_cpu and free+inactive memory >= gates.min_free_gb
@@ -67,7 +95,7 @@ scheduled at the later blocking reset + 2 minutes (pid and time in the state fil
 State: .fleet-state.json beside the manifest (step entries, plus "deferred"). A step's tmux pane, worktree and session name
 are all the step name. The prompt passed to claude is the prompt file's text, then ~/.claude/fleet-rules.md (rules
 for every fleet) and `rules.md` beside the manifest, each if it exists (both skipped by --no-rules), then, for a step with `merge_after`, the line "Queue your
-PRs only after these steps have merged: <list> (check with gh pr list --state merged)." The composed
+PRs only after these steps have merged: <list> (check with gh pr list --state merged)." (ship mode: see above). The composed
 prompt is written to .fleet-prompts/<name>.txt beside the manifest. If the prompt file starts with /goal, the
 pane gets only a short /goal pointing at that file (.fleet-prompts/<name>.goal.txt; Claude Code caps a /goal at 4000
 characters; lint fails past 3800) and naming the manifest's `orchestrator` session (default:
@@ -92,14 +120,20 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-CFG = Path.home() / ".claude-work"
 LOG = Path.home() / ".claude" / "logs" / "fleet.log"
 SHARED_RULES = Path.home() / ".claude" / "fleet-rules.md"  # rules every fleet's steps get
 GH_REPO = "__WORK_GH_ORG__/__WORK_REPO__"
+MODELS = ("haiku", "sonnet", "opus")  # a step's optional "model": the pane's claude --model
+DEFAULT_AUTOCOMPACT = "200k"  # trial since 2026-12-24: workers grew to ~366k tokens, and every turn re-reads all of it
+AUTOCOMPACT_RE = re.compile(r"(auto|[1-9]\d\dk)\Z")
 STATES = ("pending", "running", "done", "merged", "released", "failed")
 UNBLOCKS = ("merged", "released")
 MAX_PANES = 9
 DENVER = ZoneInfo("America/Denver")
+DEFAULT_CONFIG_DIR = "~/.claude-work"
+MERGE_CHECKS = ("gh", "ship")
+BD_CWD = Path.home() / "life-wiki" / "wiki"  # bd finds its database from here
+SHA_RE = re.compile(r"[0-9a-f]{7,40}\Z")
 DEFAULT_MAX_RUNNING = 8
 DEFAULT_GATES = {"usage_5h": 80, "usage_7d": 90, "max_waiting": 2, "load_per_cpu": 0.8, "min_free_gb": 2, "idle_nudge_min": 10}
 GOAL_LIMIT = 3800  # Claude Code caps a /goal condition at 4000 characters
@@ -159,10 +193,46 @@ def merge_after(step):
     return [n for n, _ in edges(step, "merge_after")]
 
 
-def lint_problems(steps):
-    """Messages for edges without a why, unknown steps and cycles (empty when clean)."""
+def mode_problems(steps, man):
+    """Messages for a bad merge_check / worktree / config_dir and, in ship mode, steps without repo or bead."""
     out = []
+    mode = man.get("merge_check", "gh")
+    if mode not in MERGE_CHECKS:
+        out.append(f"merge_check {mode!r} is not one of {', '.join(MERGE_CHECKS)}")
+    if not isinstance(man.get("worktree", True), bool):
+        out.append(f"worktree {man['worktree']!r} must be true or false")
+    cd = man.get("config_dir", DEFAULT_CONFIG_DIR)
+    if not isinstance(cd, str):
+        out.append("config_dir must be a string")
+    else:
+        p = Path(cd).expanduser()
+        word = str(p.relative_to(Path.home())) if p.is_relative_to(Path.home()) else str(p)
+        if shlex.quote(word) != word:  # it goes inside the pane's single-quoted zsh -lic '...'
+            out.append(f"config_dir {cd!r} needs shell quoting; use a path of letters, digits and ._-/ only")
+    if mode == "ship":
+        for name, st in steps.items():
+            for key in ("repo", "bead"):
+                if not (st.get(key) or "").strip():
+                    out.append(f"{name}: merge_check ship needs a `{key}`")
+    return out
+
+
+def model_problems(steps):
+    """Every step names its model: unset, a pane runs the account default (Opus), which 48 of 51 workers did by 2026-12-15."""
+    return [f"{n}: no model; set haiku (small edits with a hard check, lookups), sonnet (multi-file builds) or opus (design, judging)"
+            for n, st in steps.items() if not st.get("model")]
+
+
+def lint_problems(steps, man=None):
+    """Messages for edges without a why, unknown steps and cycles (empty when clean).
+    With the manifest, also its personal-mode keys (mode_problems)."""
+    out = (mode_problems(steps, man) if man is not None else []) + model_problems(steps)
     for name, st in steps.items():
+        if st.get("model") not in (None, *MODELS):
+            out.append(f"{name}: model {st['model']!r} is not one of {', '.join(MODELS)}")
+        size = st.get("autocompact", (man or {}).get("autocompact", DEFAULT_AUTOCOMPACT))
+        if not (isinstance(size, str) and AUTOCOMPACT_RE.match(size)):
+            out.append(f"{name}: autocompact {size!r} must be \"auto\" or a size from \"100k\" to \"999k\"")
         for key in ("blocked_by", "merge_after"):
             for b, why in edges(st, key):
                 if b not in steps:
@@ -219,7 +289,7 @@ def lint(path):
     """Lint the manifest file; returns the critical path, raises FleetError listing every problem."""
     man = json.loads(Path(path).read_text())
     steps = man.get("steps", {})
-    problems = lint_problems(steps)
+    problems = lint_problems(steps, man)
     pdir = Path(path).resolve().parent
     for name, st in steps.items():
         pf = pdir / st.get("prompt", "")
@@ -253,9 +323,15 @@ def load_manifest(path):
         for b in merge_after(step):
             if b not in m["steps"]:
                 raise FleetError(f"step {name} must merge after unknown step {b}")
+    bad = mode_problems(m["steps"], m)
+    if bad:
+        raise FleetError(f"{path}: " + "; ".join(bad))
     m["_dir"] = path.parent
     m["_path"] = path
     m["_repo"] = Path(m["repo"]).expanduser()
+    m["_cfg"] = Path(m.get("config_dir", DEFAULT_CONFIG_DIR)).expanduser()
+    m["_ship"] = m.get("merge_check", "gh") == "ship"
+    m["_worktree"] = m.get("worktree", True)
     return m
 
 
@@ -289,18 +365,18 @@ def fmt_denver(ts):
     return d.strftime(fmt)
 
 
-def account_name():
+def account_name(cfg):
     """Account of the config dir the panes run under. An unlisted dir is matched by sign-in email."""
     ca = load_ca()
     accts = ca.accounts()
-    os.environ["CLAUDE_CONFIG_DIR"] = str(CFG)  # current_name reads it; fleet is a one-shot process
+    os.environ["CLAUDE_CONFIG_DIR"] = str(cfg)  # current_name reads it; fleet is a one-shot process
     name = ca.current_name(accts)
     if name:
         return name
-    email = ca.email_of(str(CFG.resolve()))
+    email = ca.email_of(str(cfg.resolve()))
     same = [n for n, d in accts if ca.email_of(d) == email]
     if len(same) != 1:
-        raise FleetError(f"cannot tell which claude-account entry {CFG} belongs to (signed in as {email}; "
+        raise FleetError(f"cannot tell which claude-account entry {cfg} belongs to (signed in as {email}; "
                          f"matching accounts: {same or 'none'}); list it in ~/.claude/local/accounts.tsv")
     return same[0]
 
@@ -312,10 +388,10 @@ def load_ca():
     return mod
 
 
-def usage_windows():
+def usage_windows(cfg):
     """[(label, used %, reset epoch or None)] for the panes' account; error if there is no record."""
     ca = load_ca()
-    name = account_name()
+    name = account_name(cfg)
     rec = ca.usage(name)
     if not rec:
         raise FleetError(f"no usage record for account {name} (~/.claude/state/claude-account/usage-{name}.json)")
@@ -329,8 +405,10 @@ def waiting_names(m, s):
     """Running steps whose session waits on Lashaw (token starts with 👤)."""
     out = []
     for n in running_names(m, s):
-        sess = session_file(n)
-        if sess is not None and session_state(sess["sessionId"]).startswith("👤"):
+        sess = session_file(n, m["_cfg"])
+        if sess is None:
+            log(f"WARNING: no live session record named {n} in {m['_cfg']}/sessions; cannot tell if it waits on Lashaw")
+        elif session_state(sess["sessionId"], m["_cfg"]).startswith("👤"):
             out.append(n)
     return out
 
@@ -344,8 +422,20 @@ def machine_load():
     return load, pages * size / 2**30
 
 
+def is_git_tree(path):
+    r = subprocess.run(["git", "-C", str(path), "rev-parse", "--is-inside-work-tree"], capture_output=True, text=True)
+    return r.returncode == 0 and r.stdout.strip() == "true"
+
+
 def ls_files(repo):
-    return run(["git", "-C", str(repo), "ls-files"]).splitlines()
+    """Tracked files of the repo; for a folder that is not a git work tree, those of each immediate child
+    that is one, prefixed "<child>/"."""
+    if is_git_tree(repo):
+        return run(["git", "-C", str(repo), "ls-files"]).splitlines()
+    kids = [c for c in sorted(Path(repo).iterdir()) if c.is_dir() and not c.name.startswith(".") and is_git_tree(c)]
+    if not kids:
+        raise FleetError(f"{repo} is not a git work tree and has no child that is one; cannot expand touches")
+    return [f"{c.name}/{f}" for c in kids for f in run(["git", "-C", str(c), "ls-files"]).splitlines()]
 
 
 def glob_re(g):
@@ -395,7 +485,7 @@ def evaluate(m, s):
         if len(active) >= m["max_running"]:
             held.append((n, f"ceiling: {len(active)} running, max_running {m['max_running']}", None))
             continue
-        blocking = [w for w in once("usage", usage_windows)
+        blocking = [w for w in once("usage", lambda: usage_windows(m["_cfg"]))
                     if w[0] == "blocked" or (w[0] == "5h" and w[1] >= g["usage_5h"]) or (w[0] == "7d" and w[1] >= g["usage_7d"])]
         if blocking:
             held.append((n, "usage: " + "; ".join(fmt_window(*w) for w in blocking), blocking))
@@ -489,10 +579,41 @@ def now():
     return time.strftime("%Y-%m-%d %H:%M")
 
 
+def cfg_default(cfg):
+    """True for ~/.claude: Claude's own default. Exporting CLAUDE_CONFIG_DIR=$HOME/.claude makes claude show the
+    first-run setup (theme picker) instead of the signed-in account, so panes on it run with the variable unset."""
+    return Path(cfg).expanduser() == Path.home() / ".claude"
+
+
+def cfg_env_stmt(cfg):
+    """The shell statement that puts a pane on cfg's account."""
+    return "unset CLAUDE_CONFIG_DIR" if cfg_default(cfg) else f"export CLAUDE_CONFIG_DIR={cfg_shell(cfg)}"
+
+
+def cfg_shell(cfg):
+    """The config dir as a shell word: $HOME/... under home (so the default reads $HOME/.claude-work)."""
+    try:
+        return "$HOME/" + shlex.quote(str(cfg.relative_to(Path.home()))) if cfg != Path.home() else "$HOME"
+    except ValueError:
+        return shlex.quote(str(cfg))
+
+
+def autocompact(m, name):
+    """A step's auto-compact window: its own `autocompact`, else the manifest's, else the default."""
+    return m["steps"][name].get("autocompact", m.get("autocompact", DEFAULT_AUTOCOMPACT))
+
+
+def claude_flags(m, name):
+    """The flags a step's claude gets at launch and again on --resume, so a restarted step keeps its settings."""
+    model = m["steps"][name].get("model")
+    return (f"--model {model} " if model else "") + f"--autocompact {autocompact(m, name)}"
+
+
 def open_pane(m, name, prompt_file):
     repo = m["_repo"]
-    cmd = (f"zsh -lic 'export CLAUDE_CONFIG_DIR=$HOME/.claude-work; "
-           f"claude --worktree {name} -n {name} \"$(cat {shlex.quote(str(prompt_file))})\"; exec zsh -l'")
+    wt = f"--worktree {name} " if m["_worktree"] else ""
+    cmd = (f"zsh -lic '{cfg_env_stmt(m['_cfg'])}; "
+           f"claude {wt}-n {name} {claude_flags(m, name)} \"$(cat {shlex.quote(str(prompt_file))})\"; exec zsh -l'")
     window = m["window"]
     session = window.split(":")[0]
     r = subprocess.run(["tmux", "display", "-p", "-t", window, "#{window_panes}"], capture_output=True, text=True)
@@ -539,7 +660,11 @@ def compose_prompt(m, name, rules=True):
         if rules and rules_file.exists():  # a missing rules file is a deliberate choice, not an error
             text = text.rstrip("\n") + "\n\n" + rules_file.read_text().rstrip("\n") + "\n"
     after = merge_after(m["steps"][name])
-    if after:
+    if after and m["_ship"]:
+        beads = ", ".join(f"{a} ({m['steps'][a]['bead']})" for a in after)
+        text = text.rstrip("\n") + (f"\n\nRun `ship` only after these steps have merged: {beads} "
+                                    f"(check with `bd show <bead>`: closed with \"Merged\").\n")
+    elif after:
         text = text.rstrip("\n") + f"\n\nQueue your PRs only after these steps have merged: {', '.join(after)} (check with gh pr list --state merged).\n"
     return text
 
@@ -567,7 +692,7 @@ def launch(m, s, dry=False, legacy_ok=False, rules=True, wait=time.sleep):
             composed.parent.mkdir(exist_ok=True)
             composed.write_text(text)
             pane_file = pane_prompt_file(m, name, text, composed)
-            s[name].update(state="running", pane=open_pane(m, name, pane_file), started=now())
+            s[name].update(state="running", pane=open_pane(m, name, pane_file), started=now(), autocompact=autocompact(m, name))
             save_state(m, s)  # per pane, so a later failure keeps what already opened
             log(f"opened {name} in {s[name]['pane']}")
             err = check_pane(s[name]["pane"], wait)
@@ -592,8 +717,10 @@ def launch(m, s, dry=False, legacy_ok=False, rules=True, wait=time.sleep):
     return opened
 
 
-def session_file(name):
-    for p in (CFG / "sessions").glob("*.json"):
+def session_file(name, cfg):
+    """The newest live session record whose name is `name`, or None."""
+    found = []
+    for p in (cfg / "sessions").glob("*.json"):
         try:
             d = json.loads(p.read_text())
         except json.JSONDecodeError:
@@ -604,13 +731,26 @@ def session_file(name):
             os.kill(int(d["pid"]), 0)
         except ProcessLookupError:
             continue  # leftover file of a dead session
-        return d
-    return None
+        found.append((p.stat().st_mtime, d))
+    return max(found, key=lambda f: f[0])[1] if found else None
 
 
-def session_state(session_id):
+def session_by_name(name, cfg):
+    """The newest session record named `name` in the config dir's sessions/*.json (alive or not), or None."""
+    found = []
+    for p in (cfg / "sessions").glob("*.json"):
+        try:
+            d = json.loads(p.read_text())
+        except json.JSONDecodeError:
+            continue  # mid-write
+        if d.get("name") == name and d.get("sessionId"):
+            found.append((p.stat().st_mtime, d))
+    return max(found, key=lambda f: f[0])[1] if found else None
+
+
+def session_state(session_id, cfg):
     return run([str(Path.home() / ".claude/bin/session-state"), session_id],
-               env=dict(os.environ, CLAUDE_CONFIG_DIR=str(CFG))).strip()
+               env=dict(os.environ, CLAUDE_CONFIG_DIR=str(cfg))).strip()
 
 
 def pane_alive(pane):
@@ -618,7 +758,35 @@ def pane_alive(pane):
     return pane in run(["tmux", "list-panes", "-a", "-F", "#{pane_id}"]).split()
 
 
-def verify_merged(prs):
+def is_ancestor(repo, sha, branch="main"):
+    """True/False for `git merge-base --is-ancestor`; any other git failure is an error."""
+    r = subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", sha, branch], capture_output=True, text=True)
+    if r.returncode not in (0, 1):
+        raise FleetError(f"git -C {repo} merge-base --is-ancestor {sha} {branch} exited {r.returncode}: {r.stderr.strip()}")
+    return r.returncode == 0
+
+
+def verify_ship(m, name, shas):
+    """Each sha is on main in the step's repo, and the step's bead is closed with a "Merged" reason."""
+    st = m["steps"][name]
+    repo = m["_repo"] / st["repo"]
+    for sha in shas:
+        if not is_ancestor(repo, sha):
+            raise FleetError(f"{sha} is not on main in {repo}; nothing changed")
+    if not shas:
+        return
+    out = json.loads(run(["bd", "show", st["bead"], "--json"], cwd=BD_CWD))
+    if not isinstance(out, list) or len(out) != 1 or "status" not in out[0]:
+        raise FleetError(f"bd show {st['bead']} --json gave an unexpected shape: {str(out)[:200]}")
+    b = out[0]
+    if b["status"] != "closed" or not (b.get("close_reason") or "").startswith("Merged"):
+        raise FleetError(f"bead {st['bead']} is {b['status']} (close reason {b.get('close_reason')!r}), "
+                         f"not closed with \"Merged\"; nothing changed")
+
+
+def verify_merged(m, name, prs):
+    if m["_ship"]:
+        return verify_ship(m, name, prs)
     for n in prs:
         d = json.loads(run(["gh", "pr", "view", str(n), "--json", "state,mergedAt", "-R", GH_REPO]))
         if d.get("state") != "MERGED":
@@ -630,10 +798,10 @@ def merged(m, s, name, prs):
     if name not in m["steps"]:
         raise FleetError(f"unknown step {name}")
     if not prs:
-        raise FleetError("merged needs at least one PR number")
+        raise FleetError("merged needs at least one " + ("sha" if m["_ship"] else "PR number"))
     if s[name]["state"] == "released":
         raise FleetError(f"{name} is already released; nothing changed")
-    verify_merged(prs)
+    verify_merged(m, name, prs)
     s[name].update(state="merged", prs=sorted(set(s[name]["prs"]) | set(prs)))
     save_state(m, s)
     log(f"merged {name} (PRs: {prs}); pane kept")
@@ -644,23 +812,32 @@ def release(m, s, name, prs, no_pr=False):
     if name not in m["steps"]:
         raise FleetError(f"unknown step {name}")
     if not prs and not no_pr:
-        raise FleetError("release needs at least one PR number, or --no-pr")
-    verify_merged(prs)
-    sess = session_file(name)
+        raise FleetError("release needs at least one " + ("sha" if m["_ship"] else "PR number") + ", or --no-pr")
+    verify_merged(m, name, prs)
+    sess = session_file(name, m["_cfg"])
+    pane = s[name]["pane"]
+    alive = bool(pane and pane_alive(pane))
+    if sess is None and alive and not m["_worktree"]:  # by-name lookup is new in worktree:false mode; defaults unchanged
+        raise FleetError(f"{name} has a live pane {pane} but no live session record named {name} in "
+                         f"{m['_cfg']}/sessions; cannot check whether it waits on Lashaw; nothing changed")
     if sess is not None:
-        token = session_state(sess["sessionId"])
+        token = session_state(sess["sessionId"], m["_cfg"])
         if token.startswith("👤"):
             raise FleetError(f"{name} is waiting on Lashaw ({token}); nothing changed")
-    pane = s[name]["pane"]
-    if pane and pane_alive(pane):
+    if alive:
         run(["tmux", "kill-pane", "-t", pane])
         relayout(m["window"], check=False)  # cosmetic; the window may be gone
         log(f"killed pane {pane} of {name}")
-    out = run(["bash", "scripts/git-tidy.sh"], cwd=m["_repo"]).strip().splitlines()
-    log(f"tidy: {out[-1] if out else 'nothing to tidy'}")
+    if not m["_ship"]:  # ship removes merged worktrees itself
+        out = run(["bash", "scripts/git-tidy.sh"], cwd=m["_repo"]).strip().splitlines()
+        log(f"tidy: {out[-1] if out else 'nothing to tidy'}")
     s[name].update(state="released", prs=sorted(set(s[name]["prs"]) | set(prs)), released=now())
     save_state(m, s)
     log(f"released {name} (PRs: {prs or 'none'})")
+    if (m["_dir"] / "backlog.md").is_file():
+        left = [i for mark, i, _ in backlog_items(m) if mark == " "]
+        if left:
+            log(f"open backlog: {', '.join(left)}; give them to a fresh step (model haiku or sonnet), not to a session that is finished")
     return launch(m, s)
 
 
@@ -671,7 +848,7 @@ def status(m, s):
         v = s[n]
         rows.append((n, v["state"], ",".join(outstanding(m, s, n)) or "-", ",".join(merge_after(m["steps"][n])) or "-",
                      held.get(n, "-") if v["state"] != "failed" else "FAILED: " + v.get("reason", "?"), v["pane"] or "-",
-                     ",".join(f"#{p}" for p in v["prs"]) or "-"))
+                     ",".join(p if isinstance(p, str) else f"#{p}" for p in v["prs"]) or "-"))
     w = [max(len(r[i]) for r in rows) for i in range(7)]
     for r in rows:
         print("  ".join(c.ljust(w[i]) for i, c in enumerate(r)).rstrip())
@@ -719,18 +896,25 @@ def tmux_panes():
     return out
 
 
-def newest_session_id(name):
-    """Session id of the newest jsonl of a step's worktree project, or None."""
-    files = list((CFG / "projects").glob(f"*worktrees-{name}/*.jsonl"))
+def newest_session_id(name, cfg, worktree=True):
+    """Session id of the newest jsonl of a step's worktree project, or None. Without a worktree: the
+    newest session named `name` in the config dir's sessions/*.json."""
+    if not worktree:
+        d = session_by_name(name, cfg)
+        return d["sessionId"] if d else None
+    files = list((cfg / "projects").glob(f"*worktrees-{name}/*.jsonl"))
     return max(files, key=lambda f: f.stat().st_mtime).stem if files else None
 
 
 def resume_command(m, name):
-    sid = newest_session_id(name)
+    sid = newest_session_id(name, m["_cfg"], m["_worktree"])
     if not sid:
         return None
-    wt = m["_repo"] / ".claude" / "worktrees" / name
-    return f"cd {shlex.quote(str(wt))} && CLAUDE_CONFIG_DIR=$HOME/.claude-work claude --resume {sid} -n {name}"
+    if m["_worktree"]:
+        wd = m["_repo"] / ".claude" / "worktrees" / name
+    else:  # the step made its own worktree: resume where the session ran
+        wd = (session_by_name(name, m["_cfg"]) or {}).get("cwd") or m["_repo"]
+    return f"cd {shlex.quote(str(wd))} && {'env -u CLAUDE_CONFIG_DIR' if cfg_default(m['_cfg']) else 'CLAUDE_CONFIG_DIR=' + cfg_shell(m['_cfg'])} claude --resume {sid} -n {name} {claude_flags(m, name)}"
 
 
 def brief_file(m, name):
@@ -742,9 +926,9 @@ def brief_file(m, name):
 
 def nudge_text(m, name, idle_min):
     return (f"Fleet watch: you've been idle {idle_min} min. If your step still has work, continue it. "
-            f"If you're waiting on a merge, deploy, walk turn or review, take the next unclaimed item in "
-            f"{m['_dir'] / 'backlog.md'} and tell the orchestrator `claim <item> {name}`. "
-            f"If you have nothing left, send `free {name}` to the orchestrator.")
+            f"If your last PR has merged and its proof is posted, send `done {name}` with the PR numbers to the orchestrator and stop. "
+            f"If you're waiting on a merge, deploy, walk turn or review, take one small unclaimed item in "
+            f"{m['_dir'] / 'backlog.md'} and tell the orchestrator `claim <item> {name}`.")
 
 
 def send(pane, text, dry):
@@ -864,6 +1048,14 @@ def backlog(m):
             print(f"{'claimed' if mark == '~' else 'open   '}  {item}{rest}")
 
 
+def refs_ok(m, refs):
+    return all(SHA_RE.match(a) if m["_ship"] else a.isdigit() for a in refs)
+
+
+def parse_refs(m, refs):
+    return list(refs) if m["_ship"] else [int(a) for a in refs]
+
+
 def main(argv):
     argv = list(argv)
     interval = 300
@@ -886,6 +1078,10 @@ def main(argv):
         lint(args[1])
     m = load_manifest(args[1])
     s = load_state(m)
+    if cmd in ("merged", "release") and "--legacy-ok" not in flags:  # both launch what they unblock, without the lint
+        missing = model_problems({n: st for n, st in m["steps"].items() if s[n]["state"] == "pending"})
+        if missing:
+            raise FleetError("nothing changed; pending steps need a model:\n  " + "\n  ".join(missing))
     if cmd == "launch":
         launch(m, s, dry="--dry-run" in flags, legacy_ok="--legacy-ok" in flags, rules="--no-rules" not in flags)
         if "--dry-run" not in flags and subprocess.run(["pgrep", "-f", f"fleet watch {args[1]}"], capture_output=True).returncode == 1:
@@ -903,9 +1099,9 @@ def main(argv):
             raise FleetError("usage: fleet done-item <manifest> <item>")
         log(f"done: {backlog_set(m, args[2], 'x')}")
     elif cmd == "merged":
-        if len(args) < 4 or not all(a.isdigit() for a in args[3:]):
-            raise FleetError("usage: fleet merged <manifest> <step> <pr>...")
-        merged(m, s, args[2], [int(a) for a in args[3:]])
+        if len(args) < 4 or not refs_ok(m, args[3:]):
+            raise FleetError("usage: fleet merged <manifest> <step> <" + ("sha" if m["_ship"] else "pr") + ">...")
+        merged(m, s, args[2], parse_refs(m, args[3:]))
     elif cmd == "status":
         status(m, s)
     elif cmd == "mark":
@@ -915,9 +1111,9 @@ def main(argv):
         save_state(m, s)
         log(f"marked {args[2]} {args[3]}")
     else:
-        if len(args) < 3 or not all(a.isdigit() for a in args[3:]):
-            raise FleetError("usage: fleet release <manifest> <step> <pr>... [--no-pr]")
-        release(m, s, args[2], [int(a) for a in args[3:]], no_pr="--no-pr" in flags)
+        if len(args) < 3 or not refs_ok(m, args[3:]):
+            raise FleetError("usage: fleet release <manifest> <step> <" + ("sha" if m["_ship"] else "pr") + ">... [--no-pr]")
+        release(m, s, args[2], parse_refs(m, args[3:]), no_pr="--no-pr" in flags)
 
 
 if __name__ == "__main__":

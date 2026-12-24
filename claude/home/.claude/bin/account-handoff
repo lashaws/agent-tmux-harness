@@ -6,8 +6,9 @@
 
 Skips (exit 0) unless: error is the subscription usage limit, not ~/work, TMUX_PANE set, interactive
 claude ancestor found, account listed. Marks the account limited (claude-account limited), picks the
-next one with claude-account's logic, then SIGTERMs claude and types `claude --resume <id> '<prompt>'`
-into the pane. Log: ~/.claude/logs/account-handoff.log (America/Denver).
+next one with claude-account's logic, then SIGTERMs claude and types `[CLAUDE_CONFIG_DIR=<target> | (unset
+CLAUDE_CONFIG_DIR;] claude --resume <id> '<prompt>'` into the pane, then checks the new claude's environment
+really is the target account (FAIL otherwise). Log: ~/.claude/logs/account-handoff.log (America/Denver).
 Env: CLAUDE_ACCOUNT_STATE, CLAUDE_ACCOUNT_TSV (as claude-account), CLAUDE_ACCOUNT_THRESHOLD,
 CLAUDE_ACCOUNT_HANDOFF_LOG (log path).
 """
@@ -70,8 +71,8 @@ def pane_cmd(pane):
     return tmux("display", "-p", "-t", pane, "#{pane_current_command}")
 
 
-def proc_argv(pid):
-    """Real argv via sysctl KERN_PROCARGS2 (ps shows only the retitled command on macOS)."""
+def proc_args(pid):
+    """(argv, env dict) via sysctl KERN_PROCARGS2 (ps shows only the retitled command on macOS)."""
     libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
     mib = (ctypes.c_int * 3)(1, 49, pid)
     size = ctypes.c_size_t(0)
@@ -86,7 +87,53 @@ def proc_argv(pid):
     i = 1
     while i < len(parts) and parts[i] == b"":
         i += 1
-    return [x.decode() for x in parts[i:i + argc]]
+    argv = [x.decode() for x in parts[i:i + argc]]
+    env = {}
+    for x in parts[i + argc:]:
+        if not x:
+            break
+        k, eq, v = x.decode(errors="replace").partition("=")
+        if eq:
+            env[k] = v
+    return argv, env
+
+
+def proc_argv(pid):
+    return proc_args(pid)[0]
+
+
+def descendant_claude(root):
+    """Pid of a `claude` process under root (the pane's shell), or None."""
+    rows = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,comm="], capture_output=True, text=True, check=True).stdout
+    kids, comm = {}, {}
+    for line in rows.splitlines():
+        pid, ppid, c = line.split(None, 2)
+        kids.setdefault(int(ppid), []).append(int(pid))
+        comm[int(pid)] = os.path.basename(c.strip())
+    todo = [root]
+    while todo:
+        for k in kids.get(todo.pop(), []):
+            if comm[k] == "claude":
+                return k
+            todo.append(k)
+    return None
+
+
+def relaunch_line(sid, keep, prompt, target_dir, target_is_default):
+    """Typed shell line. Selects the account explicitly: a pane may export CLAUDE_CONFIG_DIR (fleet panes
+    do), which the claude() wrapper honours, so without this the session resumes on the exhausted account."""
+    if target_is_default:
+        pre, post = "(unset CLAUDE_CONFIG_DIR; ", ")"  # default account runs with it UNSET; keeps the wrapper
+    else:
+        pre, post = "CLAUDE_CONFIG_DIR=%s " % shlex.quote(target_dir), ""
+    return pre + " ".join(["claude", "--resume", shlex.quote(sid)] + [shlex.quote(a) for a in keep] + [shlex.quote(prompt)]) + post
+
+
+def env_matches(env, target_dir, target_is_default):
+    got = env.get("CLAUDE_CONFIG_DIR")
+    if target_is_default:
+        return not got
+    return bool(got) and ca.real(got) == ca.real(target_dir)
 
 
 def claude_ancestor():
@@ -260,13 +307,28 @@ def worker(job):
         log("dropped from original argv: %s" % " ".join(dropped))
     prompt = ("The %s account hit its usage limit, so this session was resumed on %s. "
               "Continue the task from where you left off." % (job["from"], job["to"]))
-    line = " ".join(["claude", "--resume", shlex.quote(sid)] + [shlex.quote(a) for a in keep] + [shlex.quote(prompt)])
+    tdir = dict(ca.accounts())[job["to"]]
+    is_def = ca.is_default(tdir)
+    line = relaunch_line(sid, keep, prompt, tdir, is_def)
     tmux("send-keys", "-t", pane, "-l", line)
     tmux("send-keys", "-t", pane, "Enter")
     time.sleep(6)
     after = pane_cmd(pane)
     if after in SHELLS:
         msg = "pane %s still at a shell (%s) after relaunch" % (pane, after)
+        log("FAIL " + msg)
+        notify(pane, "account handoff failed: " + msg)
+        sys.exit(1)
+    shell_pid = int(tmux("display", "-p", "-t", pane, "#{pane_pid}"))
+    new = descendant_claude(shell_pid)
+    if new is None:
+        msg = "no claude process under pane %s shell %d after relaunch" % (pane, shell_pid)
+    elif not env_matches(proc_args(new)[1], tdir, is_def):
+        msg = "relaunched claude pid %d runs CLAUDE_CONFIG_DIR=%r, wanted %s" % (
+            new, proc_args(new)[1].get("CLAUDE_CONFIG_DIR"), "unset" if is_def else tdir)
+    else:
+        msg = None
+    if msg:
         log("FAIL " + msg)
         notify(pane, "account handoff failed: " + msg)
         sys.exit(1)

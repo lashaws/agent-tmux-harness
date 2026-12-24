@@ -356,7 +356,7 @@ def main():
         if not accts:
             sys.exit("claude-account: no accounts")
         sel, _ = selected(accts)
-        names = [n for n, _ in accts if n not in MANUAL]  # manual accounts are only ever pinned by name (`use`)
+        names = list(dict.fromkeys(n for n, _ in accts if n not in MANUAL))  # a name can have 2 rows; manual accounts are only ever pinned by name (`use`)
         if not names:
             sys.exit("claude-account: next: every account is manual; pin one with `use <name>`")
         nxt = names[(names.index(sel[0]) + 1) % len(names)] if sel and sel[0] in names else names[0]

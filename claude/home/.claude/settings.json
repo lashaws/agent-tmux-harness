@@ -296,7 +296,18 @@
     "postman@claude-plugins-official": false,
     "frontend-design@anthropic-plugin-directory": true,
     "cc-plugin-you-should-know@builtin": true,
-    "caveman@anthropic-plugin-directory": true
+    "caveman@anthropic-plugin-directory": true,
+    "engineering@synced": false,
+    "operations@synced": false,
+    "design@synced": false,
+    "bio-research@synced": false,
+    "sales@synced": false,
+    "legal@synced": false,
+    "product-management@synced": false,
+    "productivity@synced": false,
+    "marketing@synced": false,
+    "finance@synced": false,
+    "data@synced": false
   },
   "outputStyle": "Proactive",
   "sandbox": {

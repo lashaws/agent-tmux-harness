@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Wait for one queued pull request, then say what happened. Run it as ONE background task per PR; the task's
+end wakes the session, so nothing polls from inside the conversation.
+
+  pr-wait <number> [--repo owner/name] [--max-min 30] [--ignore-checks]
+
+Without --repo it uses the current checkout's repo. It listens for GitHub's pull request events and re-reads the PR
+after each one, and every 5 minutes anyway: events sent while the listener is not attached are never delivered, and
+a drop from the merge queue sends none.
+
+The last line says what happened, and the exit code matches:
+  0  merged
+  1  error (gh failed, bad arguments); the reason is on stderr
+  2  closed without merging
+  3  merge conflict
+  4  not queued: never queued, or dropped from the queue
+  5  a check failed (--ignore-checks skips this, for a failing check that is not required)
+  8  still open and queued after --max-min
+"""
+import argparse
+import json
+import subprocess
+import sys
+import tempfile
+import time
+
+EVENTS = ",".join(f"com.github.pull_request.{e}.v1" for e in ("state.changed", "merge_conflict"))
+REREAD = 300  # seconds between reads when no event arrives
+SETTLE = 15  # seconds before a second look at "not queued": GitHub shows neither flag while it moves a PR into the queue
+ATTACH = 30  # seconds for the listener to attach
+QUERY = """query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){
+state mergeable isInMergeQueue autoMergeRequest{enabledAt} mergeCommit{oid}
+commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}"""
+
+
+class WaitError(Exception):
+    pass
+
+
+def gh(args):
+    r = subprocess.run(["gh", *args], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise WaitError(f"gh {args[0]} {args[1]} exited {r.returncode}: {r.stderr.strip()}")
+    return r.stdout
+
+
+def read_pr(repo, number):
+    owner, name = repo.split("/")
+    out = json.loads(gh(["api", "graphql", "-f", f"query={QUERY}", "-f", f"o={owner}", "-f", f"r={name}", "-F", f"n={number}"]))
+    return out["data"]["repository"]["pullRequest"]
+
+
+def verdict(pr, ignore_checks=False):
+    """(exit code, message), or None while the PR is open, queued and healthy."""
+    if pr["state"] == "MERGED":
+        return 0, f"merged as {pr['mergeCommit']['oid'][:9]}"
+    if pr["state"] == "CLOSED":
+        return 2, "closed without merging"
+    if pr["mergeable"] == "CONFLICTING":
+        return 3, "has a merge conflict"
+    roll = pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]
+    if not ignore_checks and roll and roll["state"] in ("FAILURE", "ERROR"):
+        return 5, "has a failed check (gh pr checks shows which)"
+    if not pr["isInMergeQueue"] and not pr["autoMergeRequest"]:
+        return 4, "is not queued: never queued, or dropped from the queue"
+    return None
+
+
+def listen(url, seconds, log):
+    return subprocess.Popen(["gh", "event", "listen", "--resource", url, "--event", EVENTS, "--timeout", f"{seconds}s"],
+                            stdout=subprocess.DEVNULL, stderr=log)
+
+
+def wait_attached(proc, path, clock=time.time, sleep=time.sleep):
+    end = clock() + ATTACH
+    while clock() < end:
+        with open(path) as f:
+            text = f.read()
+        if "Listening for events" in text:
+            return
+        if proc.poll() is not None:
+            raise WaitError(f"gh event listen exited {proc.returncode}: {text.strip()}")
+        sleep(0.5)
+    raise WaitError(f"gh event listen did not attach in {ATTACH} s")
+
+
+def wait(repo, number, max_min, ignore_checks=False, clock=time.time, sleep=time.sleep):
+    url = f"https://github.com/{repo}/pull/{number}"
+    end = clock() + max_min * 60
+    while True:
+        left = int(end - clock())
+        if left <= 0:
+            return verdict(read_pr(repo, number), ignore_checks) or (8, f"still open and queued after {max_min} min")
+        with tempfile.NamedTemporaryFile("w", suffix=".pr-wait") as log:
+            proc = listen(url, min(REREAD, left), log)
+            try:
+                wait_attached(proc, log.name)
+                v = verdict(read_pr(repo, number), ignore_checks)  # read only once attached, so nothing falls between
+                if v and v[0] == 4:
+                    sleep(SETTLE)
+                    v = verdict(read_pr(repo, number), ignore_checks)
+                if v:
+                    return v
+                code = proc.wait()
+                if code not in (0, 8):  # 0: an event arrived, 8: its timeout
+                    with open(log.name) as f:
+                        raise WaitError(f"gh event listen exited {code}: {f.read().strip()}")
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait()
+
+
+def main(argv):
+    p = argparse.ArgumentParser(prog="pr-wait", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("number", type=int)
+    p.add_argument("--repo")
+    p.add_argument("--max-min", type=int, default=30)
+    p.add_argument("--ignore-checks", action="store_true")
+    try:
+        a = p.parse_args(argv)
+    except SystemExit as e:
+        return 1 if e.code else 0  # argparse's own 2 would read as "closed"
+    try:
+        repo = a.repo or gh(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"]).strip()
+        code, msg = wait(repo, a.number, a.max_min, a.ignore_checks)
+    except WaitError as e:
+        print(f"pr-wait: {e}", file=sys.stderr)
+        return 1
+    print(f"#{a.number} {msg}")
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
