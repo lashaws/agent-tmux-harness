@@ -62,5 +62,12 @@ subagents, SendMessage), use your tool's nearest equivalent.
 - **Merged branches go without asking.** In Lashaw's personal repos, delete branches already
   merged into main (local and remote) once `git branch --merged main` or the PR confirms it.
   Company repos follow their own tidy rules.
+- **Clean up at the end of each run.** By default, after verification, close the run's idle
+  tmux windows, panes or sessions and temporary tabs, stop its temporary listeners, and remove
+  its clean, finished worktrees and disposable scratch files and folders. Keep deliverables,
+  recovery backups, active, dirty or unmerged work, and anything that belongs to others.
+  Docker counts too: start throwaway containers with `docker run --rm`, remove others with
+  `docker rm -fv` (without `-v` the volume stays), and `docker rmi` the test images you built.
+  Verify the cleanup and mention any exceptions in the final reply.
 - **Instruction files stay short.** CLAUDE.md, AGENTS.md and GEMINI.md stay at or under 200
   lines (a guard refuses growth past it); workflows go in skills.
