@@ -138,7 +138,7 @@ try {
   rmSync(out, { recursive: true, force: true });
 }
 
-for (const suite of ['geometry', 'motion', 'typography', 'exports', 'look']) {
+for (const suite of ['excluded', 'geometry', 'motion', 'typography', 'exports', 'look']) {
   const file = join(ROOT, 'test', suite + '.mjs');
   const child = invoke(process.execPath, [file], { stdio: 'inherit' });
   if (child.status !== 0) throw new Error(`FAIL ${file} exited ${child.status}`);
