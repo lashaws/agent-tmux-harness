@@ -1,5 +1,7 @@
 #!/usr/bin/env node
+import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
+import { refuseExcluded } from './lib/excluded.mjs';
 import { runCheck } from './lib/check.mjs';
 import { runBuild } from './lib/build.mjs';
 import { runLook } from './lib/look.mjs';
@@ -41,6 +43,7 @@ try {
     seen.add(t.name);
   }
   if (flags.pattern && flags.form) throw new Error('choose either --form or --pattern');
+  refuseExcluded(['.', resolve(flags.dir ?? '.', pos[0]), flags.dir ?? '.', flags.out ?? '.']);
   code = await run({ pos, flags });
 } catch (err) {
   console.error(`visual: ${err.message}`);
