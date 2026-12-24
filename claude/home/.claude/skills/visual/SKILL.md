@@ -5,6 +5,9 @@ description: Choose, create, revise and review charts, diagrams, animations and 
 
 # Visual explanations
 
+**Stop here if the project's own visual skill replaces this one** (that skill or your local
+rules say so). Follow only that skill and its kit.
+
 Choose what helps the reader understand the point fastest. Honor the requested format and
 scope. Figure out the audience, destination and takeaway from context. Ask only when a missing
 answer changes the result. Keep design choices and drafts internal unless requested.
