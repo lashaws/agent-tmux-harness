@@ -266,6 +266,8 @@ def running_procs():
 
 def rule_heavy(segs, procs=None):
     for seg in segs:
+        if any(Path(t).name == "heavy" or t in ("$H", "${H}") for t in seg[:3]):
+            continue  # heavy queues it itself
         kind = heavy_kind(seg)
         if not kind:
             continue

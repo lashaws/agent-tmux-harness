@@ -927,6 +927,16 @@ for running, want in ((1, "ok"), (2, "refused")):
     check(f"heavy: new build with {running} running -> {want}", got, want)
 bgm.rule_heavy([["ls"]], [(i, 1, "docker build .") for i in range(5)])  # raises if a non-heavy command were refused
 check("heavy: a non-heavy command is never refused", True, True)
+busy = [(i, 1, "docker build .") for i in range(100, 102)]
+for seg in (["heavy", "npx", "vitest", "run"], ["/x/bin/heavy", "npm", "run", "build"], ["$H", "npx", "vitest", "run"], ["timeout", "600", "heavy", "next", "build"]):
+    bgm.rule_heavy([seg], busy)  # raises if refused: heavy queues it itself
+    check(f"heavy: {' '.join(seg)} is not refused while 2 run", True, True)
+try:
+    bgm.rule_heavy([["heavy", "ls"], ["npm", "run", "build"]], busy)
+    got = "ok"
+except bgm.Refuse:
+    got = "refused"
+check("heavy: a raw run after a queued one is still refused", got, "refused")
 
 guard("gh pr merge refused", "gh pr merge 5 --squash", 2, IR)
 guard("git push refused", "git push origin x", 2, IR)
