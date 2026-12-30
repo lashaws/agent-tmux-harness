@@ -241,7 +241,7 @@ class E2E(unittest.TestCase):
         self.assertLess(pos["WORKING"], pos["IDLE"])
         self.assertIn("charlie-ready", "\n".join(lines[pos["READY FOR YOU"]:pos["WORKING"]]))
         self.assertIn("bravo-work", "\n".join(lines[pos["WORKING"]:pos["IDLE"]]))
-        self.assertNotIn("delta-idle", scr)  # Idle is collapsed to its header
+        self.assertIn("delta-idle", "\n".join(lines[pos["IDLE"]:]))  # always listed
 
     def test_03_selection_stays_on_its_id_while_another_row_flips(self):
         before = self.sel_line()
@@ -329,21 +329,8 @@ class E2E(unittest.TestCase):
         self.assertEqual(self.client_session(), "command")
         self.assertEqual(len(self.command_panes()), 2)
 
-    def test_08_idle_expands_and_jumps(self):
-        for _ in range(30):  # next lane until the Idle header is selected
-            if "IDLE" in self.sel_line():
-                break
-            self.keys("n")
-            time.sleep(0.3)
-        self.assertIn("IDLE", self.sel_line())
-        # leaving an agent for the header (which is no agent) hands it back and says so, without an error in the footer
-        wait_for(lambda: self.loan() is None, what="loan returned on the Idle header")
-        wait_for(lambda: "select an agent" in tmux("capture-pane", "-p", "-t", self.stage_pane()), what="idle stage text")
-        self.assertNotIn("loan:", self.screen())
-        self.keys("Enter")
-        wait_for(lambda: "delta-idle" in self.screen(), what="idle rows expanded")
-        self.keys("j")
-        wait_for(lambda: "delta-idle" in self.sel_line(), what="delta-idle selected")
+    def test_08_jump_to_an_idle_session(self):
+        self.select_row("delta-idle")
         time.sleep(0.8)  # let the loan settle first: Enter must hand it back before jumping
         self.keys("Enter")
         delta = self.sessions["delta-idle"]
@@ -474,43 +461,43 @@ class E2E(unittest.TestCase):
     def active_pane(self):
         return tmux("display-message", "-p", "-t", "=command:", "#{pane_id}").strip()
 
-    def load_tab_keys(self):
-        lines = [l for l in (HERE.parent / "tmux.conf").read_text().splitlines() if l.startswith(("bind -n Tab ", "bind Tab "))]
-        self.assertEqual(len(lines), 2)
-        conf = self.tmp / "tab-keys.conf"
+    def load_switch_key(self):
+        lines = [l for l in (HERE.parent / "tmux.conf").read_text().splitlines() if l.startswith("bind -n C-Space ")]
+        self.assertEqual(len(lines), 1)
+        conf = self.tmp / "switch-key.conf"
         conf.write_text("\n".join(["setw -g mode-keys vi", *lines]) + "\n")
         tmux("source-file", str(conf))
 
     def press(self, key):
         """The bytes iTerm sends, through the real client, so tmux's key tables see them."""
-        os.write(self.client[1], {"tab": b"\t"}[key])
+        os.write(self.client[1], {"ctrl-space": b"\x00"}[key])
 
-    def test_24_tab_goes_back_and_forth(self):
-        self.load_tab_keys()
+    def test_24_ctrl_space_goes_back_and_forth(self):
+        self.load_switch_key()
         self.view_command()
         tmux("select-pane", "-t", self.tui_pane())  # an earlier test may have left the keyboard in the agent
         self.select_row("bravo-work")
         b = self.sessions["bravo-work"]["pane"]
         wait_for(lambda: (self.loan() or {}).get("agent") == b, what="loan of bravo")
         for _ in range(3):
-            self.press("tab")
+            self.press("ctrl-space")
             wait_for(lambda: self.active_pane() == b, what="keyboard in the agent")
-            self.press("tab")
+            self.press("ctrl-space")
             wait_for(lambda: self.active_pane() == self.tui_pane(), what="keyboard in the list")
         self.assertIn("bravo-work", self.sel_line())
-        self.press("tab")
+        self.press("ctrl-space")
         wait_for(lambda: self.active_pane() == b, what="keyboard in the agent")
         tmux("copy-mode", "-t", b)  # scrolled up in the agent: the key still works
-        self.press("tab")
+        self.press("ctrl-space")
         wait_for(lambda: self.active_pane() == self.tui_pane(), what="back to the list from copy mode")
         tmux("send-keys", "-t", b, "-X", "cancel")
 
     def test_26_the_agent_still_gets_its_keys(self):
         """(where, what is pressed, the bytes the program must read); the keyboard never leaves the program."""
-        self.load_tab_keys()
+        self.load_switch_key()
         paste = b"\x1b[200~a\tb\x1b[201~"
-        for where, sent, want in (("command", b"\x1b[Z", b"\x1b[Z"), ("command", b"\x02\t", b"\t"), ("command", paste, paste),
-                                  ("home", b"\t", b"\t"), ("home", b"\x1b[Z", b"\x1b[Z")):
+        for where, sent, want in (("command", b"\x1b[Z", b"\x1b[Z"), ("command", b"\t", b"\t"), ("command", paste, paste),
+                                  ("home", b"\x00", b"\x00"), ("home", b"\t", b"\t"), ("home", b"\x1b[Z", b"\x1b[Z")):
             with self.subTest(where=where, sent=sent):
                 got = self.tmp / "got"
                 got.unlink(missing_ok=True)
@@ -527,8 +514,8 @@ class E2E(unittest.TestCase):
                 finally:
                     tmux("kill-pane", "-t", p, check=False)
 
-    def test_24b_fast_tabs_are_all_counted(self):
-        self.load_tab_keys()
+    def test_24b_fast_presses_are_all_counted(self):
+        self.load_switch_key()
         self.view_command()
         tmux("select-pane", "-t", self.tui_pane())
         self.select_row("bravo-work")
@@ -539,14 +526,14 @@ class E2E(unittest.TestCase):
                 tmux("select-pane", "-t", self.tui_pane())
                 time.sleep(0.13)  # not in step with the 0.5 s refresh, so some presses land in the middle of one
                 for _ in range(n):
-                    self.press("tab")
+                    self.press("ctrl-space")
                     time.sleep(gap)
                 time.sleep(0.45)
-                self.assertEqual(self.active_pane(), b if n % 2 else self.tui_pane(), f"{n} tabs {gap}s apart")
+                self.assertEqual(self.active_pane(), b if n % 2 else self.tui_pane(), f"{n} presses {gap}s apart")
                 self.assertEqual((self.loan() or {}).get("agent"), b)
 
     def test_25_an_agent_that_finishes_in_front_of_you_stays_put(self):
-        self.load_tab_keys()
+        self.load_switch_key()
         self.view_command()
         self.select_row("bravo-work")
         b = self.sessions["bravo-work"]["pane"]
@@ -554,9 +541,9 @@ class E2E(unittest.TestCase):
         self.addCleanup(self.write_session, "bravo-work", status="busy", updated=9_000_000)
         tmux("select-pane", "-t", self.tui_pane())
         os.write(self.client[1], b"\x1b[I")  # the terminal has focus, so the pane you are in is marked seen
-        self.press("tab")
+        self.press("ctrl-space")
         wait_for(lambda: self.active_pane() == b, what="keyboard in the agent")
-        self.write_session("bravo-work", status="shell", updated=8_000_000)  # done, and seen at once: Idle (collapsed)
+        self.write_session("bravo-work", status="shell", updated=8_000_000)  # done, and seen at once: Idle
         idle = lambda: (l := self.screen().splitlines()) and next(i for i, x in enumerate(l) if "IDLE" in x) \
             < next((i for i, x in enumerate(l) if "bravo-work" in x), -1)
         wait_for(idle, what="bravo under the Idle header")
@@ -565,7 +552,7 @@ class E2E(unittest.TestCase):
             self.assertEqual(self.active_pane(), b)
             self.assertIn("bravo-work", self.sel_line())
             time.sleep(0.3)
-        self.press("tab")
+        self.press("ctrl-space")
 
     def test_23_new_keys_in_command_create_the_pane_outside_it(self):
         lines = [l for l in (HERE.parent / "tmux.conf").read_text().splitlines()
