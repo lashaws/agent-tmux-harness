@@ -32,9 +32,9 @@ window. A pane can only be in one place, so if another terminal shows the agent'
 recently (tmux `client_activity`) gets it; the stage then says "open in another terminal". A forgotten terminal left
 on that window does not block the stage.
 
-`Tab` moves the keyboard from the list to the loaned pane and back (the way back is bound in `tmux.conf`); `prefix Tab`
-sends the agent a real Tab. `Shift-Tab` always reaches the agent: Claude and Codex switch modes with it. The row you chose
-stays chosen: an agent that finishes in front of you keeps its row under the collapsed Idle header, and a pane whose
+`Ctrl-Space` (no prefix; bound in `tmux.conf`) moves the keyboard from the list to the loaned pane and back. `Tab` and
+`Shift-Tab` always reach the agent: completion, and the mode switch of Claude and Codex. The row you chose
+stays chosen: an agent that finishes in front of you moves to Idle (always listed) with the highlight, and a pane whose
 session id changes (`/clear`, Claude exited) keeps the highlight, so no other agent is swapped into the pane you type in.
 Moving from one agent to the next is one tmux call (both swaps), so the stage text does not flash in between.
 

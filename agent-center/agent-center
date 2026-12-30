@@ -430,7 +430,7 @@ def fmt_mem(mb: int) -> str:
 
 # ---------------------------------------------------------------- stage and loan
 
-STAGE_IDLE = "select an agent; → to type into it"
+STAGE_IDLE = "select an agent; Ctrl-Space to type into it"
 
 
 def stage_text_path() -> Path:
@@ -513,7 +513,7 @@ def command_viewed(home_window: str | None) -> bool:
 def refused_stage_text(row: dict | None, pane: dict | None, state: str) -> str | None:
     """Stage text for a live tmux row whose loan was refused because another client shows its home window; None when
     this is not that case (the caller picks STAGE_IDLE or the row's info)."""
-    if state != VIEW_ELSEWHERE or not row or row.get("header") or row["kind"] != "tmux" or not pane or pane["dead"]:
+    if state != VIEW_ELSEWHERE or not row or row["kind"] != "tmux" or not pane or pane["dead"]:
         return None
     return f"{row['name']}: open in another terminal ({pane['session']}:{pane['window_index']})\n⏎ jumps there"
 
@@ -1173,9 +1173,6 @@ def age(since: int, now: float) -> str:
     return f"{d // 86400}d" if d >= 86400 else f"{d // 3600}h" if d >= 3600 else f"{d // 60}m" if d >= 60 else f"{d}s"
 
 
-IDLE_HEADER = {"id": "__idle__", "lane": "idle", "header": True, "name": "idle sessions", "pane": ""}
-
-
 class View:
     """Everything the TUI draws, kept apart from curses so the layout logic is plain data."""
 
@@ -1189,25 +1186,11 @@ class View:
         self.sel_idx = 0
         self.msg, self.msg_at = "", 0.0
         self.top = 0
-        self.idle_open = False
 
     @property
     def selectable(self) -> list[dict]:
-        """Rows in lane order; the Idle lane contributes its header (to expand it) and, once expanded, its rows. While
-        collapsed it still shows the chosen row: an agent that finishes in front of you must not lose the selection,
-        which would swap another agent into the pane you are typing in."""
-        rows = self.snap["rows"]
-        out = [r for r in rows if r["lane"] != "idle"]
-        idle = [r for r in rows if r["lane"] == "idle"]
-        if idle:
-            out.append(IDLE_HEADER)
-            out += [r for r in idle if self.idle_open or self.chosen(r)]
-        return out
-
-    def chosen(self, r: dict) -> bool:
-        if r["id"] in (self.want_id, self._sel):
-            return True
-        return bool(self.want_pane) and r.get("pane") == self.want_pane and all(x["id"] != self.want_id for x in self.snap["rows"])
+        """Every row, in lane order (tick sorts them)."""
+        return self.snap["rows"]
 
     @property
     def sel_id(self) -> str | None:
@@ -1217,15 +1200,9 @@ class View:
     def sel_id(self, v: str | None) -> None:
         self._sel = self.want_id = v
         self.want_pane = next((r.get("pane", "") for r in self.snap["rows"] if r["id"] == v), "")
-        for i, r in enumerate(self.selectable):  # leaving a row that only showed because it was chosen shortens the list
+        for i, r in enumerate(self.selectable):
             if r["id"] == v:
                 self.sel_idx, self.sel_lane = i, r["lane"]
-
-    def toggle_idle(self) -> None:
-        """Expand or collapse Idle; the selection stays on the header when it collapses."""
-        self.idle_open = not self.idle_open
-        self.sel_id = IDLE_HEADER["id"]
-        self.set_snapshot(self.snap)
 
     def set_snapshot(self, snap: dict) -> None:
         """Keep the selection on the same session id however rows reorder or change lane. If that id is gone, take the
@@ -1290,12 +1267,7 @@ class View:
             if not lr:
                 continue
             color = {"waiting": "yellow", "ready": "green", "working": "peach", "other": "blue", "idle": "dim"}[lane]
-            if lane == "idle":  # a selectable header: Enter expands or collapses it
-                mark = "▸" if self.sel_id == IDLE_HEADER["id"] else " "
-                out.append((f"{mark}{LANE_TITLES[lane]} ({len(lr)})" + ("  ▾" if self.idle_open else "  ⏎ expand"), color, IDLE_HEADER["id"]))
-                lr = [r for r in lr if self.idle_open or self.chosen(r)]
-            else:
-                out.append((f"{LANE_TITLES[lane]} ({len(lr)})", color, None))
+            out.append((f"{LANE_TITLES[lane]} ({len(lr)})", color, None))
             for r in lr:
                 mark = "▸" if r["id"] == self.sel_id else " "
                 if lane == "waiting":
@@ -1367,7 +1339,7 @@ def tui(stdscr, cfg: dict) -> None:
     last = 0.0
     errors: list[str] = []
     prev_sel, synced, changed_at, loan_dirty = None, None, 0.0, True
-    footer_help = " tab list ⇄ agent  ↑↓ move  ⏎ jump  n lane  r refresh  q quit"
+    footer_help = " ^Space list ⇄ agent  ↑↓ move  ⏎ jump  n lane  r refresh  q quit"
 
     def sync_loan():
         """Settle the loan: lend the selected live tmux pane while a client is attached to `command` showing the command
@@ -1381,17 +1353,17 @@ def tui(stdscr, cfg: dict) -> None:
             center.panes = panes
             on_loan = (center.loan.read() or {}).get("agent")
             home = None
-            if row and not row.get("header") and row["kind"] == "tmux" and row["pane"] in panes:
+            if row and row["kind"] == "tmux" and row["pane"] in panes:
                 home = (center.loan.read() or {})["home_window"] if on_loan == row["pane"] else panes[row["pane"]]["window"]
             state = command_view_state(home)
-            if state == VIEW_OK and row and not row.get("header") and row["kind"] == "tmux" and row["pane"] in panes \
+            if state == VIEW_OK and row and row["kind"] == "tmux" and row["pane"] in panes \
                     and not panes[row["pane"]]["dead"] and (panes[row["pane"]]["session"] != COMMAND_SESSION or on_loan == row["pane"]):
                 center.loan.lend(row["pane"])
                 write_stage_text(f"on loan to the command center: {row['name']}")
             else:
                 warn = center.loan.give_back()
-                refused = refused_stage_text(row, panes.get(row["pane"]) if row and row.get("kind") == "tmux" else None, state)
-                write_stage_text(refused or (STAGE_IDLE if not row or row.get("header") or row["kind"] == "tmux" else stage_info(row)))
+                refused = refused_stage_text(row, panes.get(row["pane"]) if row and row["kind"] == "tmux" else None, state)
+                write_stage_text(refused or (STAGE_IDLE if not row or row["kind"] == "tmux" else stage_info(row)))
                 if warn:
                     view.msg, view.msg_at = warn, time.time()
         except (RuntimeError, OSError, KeyError) as e:
@@ -1475,7 +1447,7 @@ def tui(stdscr, cfg: dict) -> None:
             view.move(-1)
         elif ch == ord("n"):
             view.next_lane()
-        elif ch in (9, curses.KEY_RIGHT, ord("l")):  # Tab; in the agent, tmux.conf's Tab comes back
+        elif ch in (9, curses.KEY_RIGHT, ord("l")):  # Tab: what tmux.conf's Ctrl-Space sends here
             if loan_dirty or synced != view.sel_id:  # already settled: skip the checks, the keyboard should move at once
                 sync_loan()
             loan = center.loan.read()
@@ -1496,8 +1468,6 @@ def tui(stdscr, cfg: dict) -> None:
                 view.msg, view.msg_at = f"relayout: {e}", time.time()
         elif ch == ord("r"):
             refresh_all(reset_focus=True)
-        elif ch in (10, 13, curses.KEY_ENTER, ord(" ")) and view.selected() and view.selected().get("header"):
-            view.toggle_idle()
         elif ch in (10, 13, curses.KEY_ENTER) and view.selected():
             try:
                 view.msg = center.jump(view.selected())

@@ -799,47 +799,17 @@ class TestIdleLane(unittest.TestCase):
         return {"rows": [mk("w", "waiting"), mk("k", "working"), mk("i1", "idle"), mk("i2", "idle", badge="new session"), *extra],
                 "fleets": [], "errors": []}
 
-    def test_header_is_selectable_and_tab_reaches_it(self):
+    def test_idle_rows_are_always_listed_and_selectable(self):
         v = ac.View()
         v.set_snapshot(self.snap())
-        self.assertEqual([r["id"] for r in v.selectable], ["w", "k", "__idle__"])
+        self.assertEqual([r["id"] for r in v.selectable], ["w", "k", "i1", "i2"])
+        self.assertIn(("✓ IDLE (2)", "dim", None), v.lines(120, 0))  # a plain title, like the other lanes
+        self.assertTrue(all(any(rid == i for _, _, rid in v.lines(120, 0)) for i in ("i1", "i2")))
         v.next_lane()
         v.next_lane()
-        self.assertEqual(v.sel_id, "__idle__")
-        self.assertTrue(v.selected().get("header"))
-        self.assertTrue(any("✓ IDLE (2)" in t and rid == "__idle__" for t, _, rid in v.lines(120, 0)))
-
-    def test_toggle_expands_and_rows_are_selectable(self):
-        v = ac.View()
-        v.set_snapshot(self.snap())
-        v.sel_id = "__idle__"
-        v.set_snapshot(v.snap)
-        v.toggle_idle()
-        self.assertTrue(v.idle_open)
-        self.assertEqual([r["id"] for r in v.selectable], ["w", "k", "__idle__", "i1", "i2"])
-        v.move(2)
-        self.assertEqual(v.sel_id, "i2")
-        self.assertEqual(v.selected()["badge"], "new session")
-        self.assertTrue(any(rid == "i2" for _, _, rid in v.lines(120, 0)))
-
-    def test_expanded_state_and_selection_survive_refresh(self):
-        v = ac.View()
-        v.set_snapshot(self.snap())
-        v.sel_id = "__idle__"
-        v.toggle_idle()
-        v.move(2)
-        v.set_snapshot(self.snap(extra=[{"id": "n", "lane": "waiting", "account": "a", "name": "n", "badge": "👤", "ask": "", "since": 0, "next": "", "kind": "tmux", "pane": "%2"}]))
-        self.assertTrue(v.idle_open)
-        self.assertEqual(v.sel_id, "i2")
-
-    def test_collapse_returns_selection_to_header(self):
-        v = ac.View()
-        v.set_snapshot(self.snap())
-        v.sel_id = "__idle__"
-        v.toggle_idle()
+        self.assertEqual(v.sel_id, "i1")
         v.move(1)
-        v.toggle_idle()
-        self.assertEqual((v.idle_open, v.sel_id), (False, "__idle__"))
+        self.assertEqual((v.sel_id, v.selected()["badge"]), ("i2", "new session"))
 
     def test_new_session_row_uses_file_name_or_cwd_basename(self):
         class T(Fixture):
@@ -861,7 +831,6 @@ class TestSelectionStability(unittest.TestCase):
 
     def test_selection_follows_the_id_through_reorders_and_lane_changes(self):
         v = ac.View()
-        v.idle_open = True
         v.set_snapshot(self.snap(self.row("a", "working", 1), self.row("b", "working", 2), self.row("c", "idle", 3), self.row("d", "idle", 4)))
         v.sel_id = "d"
         v.set_snapshot(v.snap)
@@ -870,18 +839,16 @@ class TestSelectionStability(unittest.TestCase):
         self.assertEqual(v.sel_id, "d")
         self.assertEqual(v.selected()["id"], "d")
 
-    def test_row_moving_into_the_collapsed_idle_lane_keeps_the_selection(self):
+    def test_row_moving_into_the_idle_lane_keeps_the_selection(self):
         v = ac.View()
         v.set_snapshot(self.snap(self.row("a", "working", 1), self.row("b", "working", 2), self.row("c", "working", 3)))
         v.sel_id = "b"
         v.set_snapshot(self.snap(self.row("a", "working", 1), self.row("b", "idle", 2), self.row("c", "working", 3)))
         self.assertEqual(v.sel_id, "b")
-        self.assertEqual([r["id"] for r in v.selectable], ["a", "c", "__idle__", "b"])
+        self.assertEqual([r["id"] for r in v.selectable], ["a", "c", "b"])
         self.assertTrue(any(rid == "b" for _, _, rid in v.lines(120, 0)))
-        v.move(-2)  # leaving it hides it again
+        v.move(-1)
         self.assertEqual((v.sel_id, v.sel_idx), ("c", 1))
-        self.assertEqual([r["id"] for r in v.selectable], ["a", "c", "__idle__"])
-        self.assertFalse(any(rid == "b" for _, _, rid in v.lines(120, 0)))
 
     def test_first_highlight_keeps_the_selection_before_any_key(self):
         v = ac.View()
@@ -1293,7 +1260,6 @@ class TestViewedAndBack(Patched):
         self.assertIsNone(ac.refused_stage_text(row, pane, ac.VIEW_NO_CLIENT))
         self.assertIsNone(ac.refused_stage_text(row, pane, ac.VIEW_OK))
         self.assertIsNone(ac.refused_stage_text(None, pane, ac.VIEW_ELSEWHERE))
-        self.assertIsNone(ac.refused_stage_text({"header": True, "kind": "tmux"}, pane, ac.VIEW_ELSEWHERE))
         self.assertIsNone(ac.refused_stage_text(row, dict(pane, dead=True), ac.VIEW_ELSEWHERE))
         self.assertIsNone(ac.refused_stage_text(row, None, ac.VIEW_ELSEWHERE))
 
