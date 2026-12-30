@@ -329,12 +329,16 @@ class E2E(unittest.TestCase):
         self.assertEqual(len(self.command_panes()), 2)
 
     def test_08_idle_expands_and_jumps(self):
-        for _ in range(30):  # Tab until the Idle header is selected
+        for _ in range(30):  # next lane until the Idle header is selected
             if "IDLE" in self.sel_line():
                 break
-            self.keys("Tab")
+            self.keys("n")
             time.sleep(0.3)
         self.assertIn("IDLE", self.sel_line())
+        # leaving an agent for the header (which is no agent) hands it back and says so, without an error in the footer
+        wait_for(lambda: self.loan() is None, what="loan returned on the Idle header")
+        wait_for(lambda: "select an agent" in tmux("capture-pane", "-p", "-t", self.stage_pane()), what="idle stage text")
+        self.assertNotIn("loan:", self.screen())
         self.keys("Enter")
         wait_for(lambda: "delta-idle" in self.screen(), what="idle rows expanded")
         self.keys("j")
@@ -465,6 +469,91 @@ class E2E(unittest.TestCase):
         self.ac("ensure")
         self.assert_split(COLS, what="after ensure")
         wait_for(lambda: "WAITING ON YOU" in self.screen(), what="TUI back")
+
+    def active_pane(self):
+        return tmux("display-message", "-p", "-t", "=command:", "#{pane_id}").strip()
+
+    def load_tab_keys(self):
+        lines = [l for l in (HERE.parent / "tmux.conf").read_text().splitlines() if l.startswith(("bind -n BTab ", "bind BTab "))]
+        self.assertEqual(len(lines), 2)
+        conf = self.tmp / "tab-keys.conf"
+        conf.write_text("\n".join(["setw -g mode-keys vi", *lines]) + "\n")
+        tmux("source-file", str(conf))
+
+    def press(self, key):
+        """The bytes iTerm sends, through the real client, so tmux's key tables see them."""
+        os.write(self.client[1], {"tab": b"\t", "shift-tab": b"\x1b[Z", "prefix": b"\x02"}[key])
+
+    def test_24_tab_goes_to_the_agent_and_shift_tab_comes_back(self):
+        self.load_tab_keys()
+        self.view_command()
+        tmux("select-pane", "-t", self.tui_pane())  # an earlier test may have left the keyboard in the agent
+        self.select_row("bravo-work")
+        b = self.sessions["bravo-work"]["pane"]
+        wait_for(lambda: (self.loan() or {}).get("agent") == b, what="loan of bravo")
+        for _ in range(2):
+            self.press("tab")
+            wait_for(lambda: self.active_pane() == b, what="keyboard in the agent")
+            self.press("shift-tab")
+            wait_for(lambda: self.active_pane() == self.tui_pane(), what="keyboard in the list")
+        self.press("shift-tab")  # already in the list: nothing moves
+        time.sleep(0.5)
+        self.assertEqual(self.active_pane(), self.tui_pane())
+        self.assertIn("bravo-work", self.sel_line())
+        self.press("tab")
+        wait_for(lambda: self.active_pane() == b, what="keyboard in the agent")
+        self.press("prefix")
+        self.press("shift-tab")  # goes to the agent itself (Claude's mode switch): the keyboard stays there
+        time.sleep(0.5)
+        self.assertEqual(self.active_pane(), b)
+        tmux("copy-mode", "-t", b)  # scrolled up in the agent: the key still works
+        self.press("shift-tab")
+        wait_for(lambda: self.active_pane() == self.tui_pane(), what="back to the list from copy mode")
+        tmux("send-keys", "-t", b, "-X", "cancel")
+
+    def test_26_shift_tab_reaches_the_program_where_it_should(self):
+        self.load_tab_keys()
+        self.view_command()
+        got = self.tmp / "got"
+        reader = f"stty raw -echo; exec dd bs=1 count=3 of={got} 2>/dev/null"
+        # outside `command`: the plain key
+        self.view_home()
+        w = tmux("new-window", "-P", "-F", "#{window_id}", "-t", "home:", reader).strip()
+        self.addCleanup(tmux, "kill-window", "-t", w, check=False)
+        time.sleep(0.5)
+        self.press("shift-tab")
+        wait_for(lambda: got.exists() and got.read_bytes() == b"\x1b[Z", what="Shift-Tab in another session")
+        # inside `command`, in a pane that is not the list: prefix Shift-Tab
+        got.unlink()
+        self.view_command()
+        p = tmux("split-window", "-P", "-F", "#{pane_id}", "-t", "=command:1", reader).strip()
+        self.addCleanup(tmux, "kill-pane", "-t", p, check=False)
+        time.sleep(0.5)
+        self.press("prefix")
+        self.press("shift-tab")
+        wait_for(lambda: got.exists() and got.read_bytes() == b"\x1b[Z", what="prefix Shift-Tab in the command window")
+
+    def test_25_an_agent_that_finishes_in_front_of_you_stays_put(self):
+        self.load_tab_keys()
+        self.view_command()
+        self.select_row("bravo-work")
+        b = self.sessions["bravo-work"]["pane"]
+        wait_for(lambda: (self.loan() or {}).get("agent") == b, what="loan of bravo")
+        self.addCleanup(self.write_session, "bravo-work", status="busy", updated=9_000_000)
+        tmux("select-pane", "-t", self.tui_pane())
+        os.write(self.client[1], b"\x1b[I")  # the terminal has focus, so the pane you are in is marked seen
+        self.press("tab")
+        wait_for(lambda: self.active_pane() == b, what="keyboard in the agent")
+        self.write_session("bravo-work", status="shell", updated=8_000_000)  # done, and seen at once: Idle (collapsed)
+        idle = lambda: (l := self.screen().splitlines()) and next(i for i, x in enumerate(l) if "IDLE" in x) \
+            < next((i for i, x in enumerate(l) if "bravo-work" in x), -1)
+        wait_for(idle, what="bravo under the Idle header")
+        for _ in range(10):  # 3 s: several refreshes and the loan debounce
+            self.assertEqual((self.loan() or {}).get("agent"), b, "another agent was swapped in")
+            self.assertEqual(self.active_pane(), b)
+            self.assertIn("bravo-work", self.sel_line())
+            time.sleep(0.3)
+        self.press("shift-tab")
 
     def test_23_new_keys_in_command_create_the_pane_outside_it(self):
         lines = [l for l in (HERE.parent / "tmux.conf").read_text().splitlines()

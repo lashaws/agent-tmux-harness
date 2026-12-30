@@ -144,11 +144,12 @@ class TestOtherPanes(Fixture):
         (self.sdir / "loan.json").write_text(json.dumps({"agent": "%13", "stage": "%10", "home_window": "@1", "status": "lent"}))
         rows = c.tick()["rows"]
         self.assertEqual([(r["id"], r["lane"]) for r in rows],
-                         [("s1", "working"), ("pane:%13", "other"), ("pane:%8", "other"), ("pane:%7", "other")])
-        cx = rows[3]
+                         [("s1", "working"), ("pane:%7", "other"), ("pane:%8", "other"), ("pane:%13", "other")])  # by name, not activity
+        cx = rows[1]
         self.assertEqual((cx["account"], cx["name"], cx["badge"], cx["kind"], cx["pane"], cx["cpu"], cx["rss_mb"]),
                          ("codex", "life-wiki", "home:1 · ~/life-wiki", "tmux", "%7", 10.0, 2048))
         self.assertEqual((rows[2]["name"], rows[2]["next"]), ("proj", "ship it"))  # host-name title: the folder instead
+        self.assertTrue(rows[3]["badge"].startswith("home:1 · "), rows[3]["badge"])  # on loan: its own slot, not command:1
         self.assertEqual(ac.count_line(rows), "⚙ 1")  # other panes never count as waiting or working
 
     def test_list_panes_parses_the_new_fields(self):
@@ -852,7 +853,7 @@ class TestIdleLane(unittest.TestCase):
 
 class TestSelectionStability(unittest.TestCase):
     def row(self, i, lane, since=0):
-        return {"id": i, "lane": lane, "account": "a", "name": i, "badge": "b", "ask": "", "since": since, "next": "", "kind": "tmux", "pane": "%1"}
+        return {"id": i, "lane": lane, "account": "a", "name": i, "badge": "b", "ask": "", "since": since, "next": "", "kind": "tmux", "pane": f"%{i}"}
 
     def snap(self, *rows):
         rows = sorted(rows, key=lambda r: (ac.LANES.index(r["lane"]), r["since"]))
@@ -869,13 +870,31 @@ class TestSelectionStability(unittest.TestCase):
         self.assertEqual(v.sel_id, "d")
         self.assertEqual(v.selected()["id"], "d")
 
-    def test_row_moving_into_the_collapsed_idle_lane_selects_its_lane_neighbour(self):
+    def test_row_moving_into_the_collapsed_idle_lane_keeps_the_selection(self):
         v = ac.View()
         v.set_snapshot(self.snap(self.row("a", "working", 1), self.row("b", "working", 2), self.row("c", "working", 3)))
         v.sel_id = "b"
         v.set_snapshot(self.snap(self.row("a", "working", 1), self.row("b", "idle", 2), self.row("c", "working", 3)))
-        self.assertIn(v.sel_id, ("a", "c"))
-        self.assertEqual(v.selected()["lane"], "working")
+        self.assertEqual(v.sel_id, "b")
+        self.assertEqual([r["id"] for r in v.selectable], ["a", "c", "__idle__", "b"])
+        self.assertTrue(any(rid == "b" for _, _, rid in v.lines(120, 0)))
+        v.move(-2)  # leaving it hides it again
+        self.assertEqual((v.sel_id, v.sel_idx), ("c", 1))
+        self.assertEqual([r["id"] for r in v.selectable], ["a", "c", "__idle__"])
+        self.assertFalse(any(rid == "b" for _, _, rid in v.lines(120, 0)))
+
+    def test_first_highlight_keeps_the_selection_before_any_key(self):
+        v = ac.View()
+        v.set_snapshot(self.snap(self.row("a", "ready", 1), self.row("b", "working", 2)))
+        v.set_snapshot(self.snap(self.row("a", "idle", 1), self.row("b", "working", 2), self.row("n", "waiting", 0)))
+        self.assertEqual(v.sel_id, "a")
+
+    def test_a_new_session_id_in_the_same_pane_keeps_the_selection(self):
+        v = ac.View()
+        v.set_snapshot(self.snap(self.row("a", "working", 1), self.row("b", "working", 2)))
+        v.sel_id = "b"
+        v.set_snapshot(self.snap(self.row("a", "working", 1), {**self.row("b2", "idle", 3), "pane": "%b"}))
+        self.assertEqual(v.sel_id, "b2")
 
     def test_vanished_row_gets_the_selection_back_when_it_returns(self):
         v = ac.View()
@@ -986,10 +1005,13 @@ class FakeServer(Patched):
         self.made, self.relaid, self.events, self.window_relaid, self.cmd_relaid = [], [], [], [], []
 
         def swap(args):
-            s, t = args[args.index("-s") + 1], args[args.index("-t") + 1]
-            for k in ("window", "session"):
-                self.pane_state[s][k], self.pane_state[t][k] = self.pane_state[t][k], self.pane_state[s][k]
-            self.events.append(("swap", s, t, dict(self.loan_file())))
+            rest = args
+            while rest:  # one tmux call may carry several swaps, separated by ";"
+                one, rest = (rest[:rest.index(";")], rest[rest.index(";") + 1:]) if ";" in rest else (rest, ())
+                s, t = one[one.index("-s") + 1], one[one.index("-t") + 1]
+                for k in ("window", "session"):
+                    self.pane_state[s][k], self.pane_state[t][k] = self.pane_state[t][k], self.pane_state[s][k]
+                self.events.append(("swap", s, t, dict(self.loan_file())))
         self.fake = self.patch_tmux({
             "swap-pane": swap,
             "kill-pane": lambda a: self.pane_state.pop(a[a.index("-t") + 1]),
@@ -1036,6 +1058,30 @@ class TestLoan(FakeServer):
         self.assertTrue(self.agent_home("%A"))
         self.assertEqual(self.pane_state["%B"]["session"], "command")
         self.assertEqual(self.loan_file()["agent"], "%B")
+        self.assertEqual(len(self.swaps()), 2)  # lend %A, then both swaps in one call: the stage never shows in between
+        self.assertEqual(self.window_relaid, ["@H"])
+        self.assertNotIn("prev", self.loan_file())
+        self.loan.give_back()
+        self.assertTrue(self.agent_home("%B"))
+
+    def test_crash_on_either_side_of_the_double_swap_sends_everyone_home(self):
+        before = {k: dict(v) for k, v in self.pane_state.items()}
+        for ran in (False, True):
+            self.loan.lend("%A")
+            real = self.fake.answers["swap-pane"]
+
+            def crash(args):
+                if ran:
+                    real(args)
+                raise KeyboardInterrupt
+            self.fake.answers["swap-pane"] = crash
+            with self.assertRaises(KeyboardInterrupt):
+                self.loan.lend("%B")
+            self.fake.answers["swap-pane"] = real
+            self.assertEqual(self.loan_file()["status"], "lending")
+            self.assertIsNone(self.loan.give_back())
+            self.assertEqual(self.pane_state, before, f"swaps ran: {ran}")
+            self.assertEqual(self.loan_file(), {})
 
     def test_give_back_restores_positions_and_deletes_the_file(self):
         before = {k: dict(v) for k, v in self.pane_state.items()}
