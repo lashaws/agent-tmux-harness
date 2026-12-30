@@ -1451,6 +1451,17 @@ def tui(stdscr, cfg: dict) -> None:
             errors = [f"refresh failed: {type(e).__name__}: {e}"]
         last = time.time()
 
+    def queued_tabs() -> int:
+        """How many Tabs are waiting to be read; the first other key is put back."""
+        n = 0
+        stdscr.timeout(0)
+        while (ch := stdscr.getch()) == 9:
+            n += 1
+        stdscr.timeout(200)
+        if ch != -1:
+            curses.ungetch(ch)
+        return n
+
     refresh_all()
     while True:
         draw()
@@ -1465,10 +1476,17 @@ def tui(stdscr, cfg: dict) -> None:
         elif ch == ord("n"):
             view.next_lane()
         elif ch in (9, curses.KEY_RIGHT, ord("l")):  # Tab; in the agent, tmux.conf's Tab comes back
-            sync_loan()
+            if loan_dirty or synced != view.sel_id:  # already settled: skip the checks, the keyboard should move at once
+                sync_loan()
             loan = center.loan.read()
             if loan:
-                tmux("select-pane", "-t", loan["agent"])
+                try:
+                    tmux("select-pane", "-t", loan["agent"])
+                    if queued_tabs() % 2:  # pressed again before the keyboard had moved: that press meant "back"
+                        me = tui_pane_id()
+                        tmux("if-shell", "-F", "-t", me, "#{pane_active}", f"select-pane -t {loan['agent']}", f"select-pane -t {me}")
+                except RuntimeError as e:  # the agent died since the last check: the next refresh cleans up
+                    view.msg, view.msg_at = f"loan: {e}", time.time()
             else:
                 view.msg, view.msg_at = "nothing on loan: only a live tmux pane can be typed into", time.time()
         elif ch == curses.KEY_RESIZE:

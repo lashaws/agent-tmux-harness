@@ -527,6 +527,24 @@ class E2E(unittest.TestCase):
                 finally:
                     tmux("kill-pane", "-t", p, check=False)
 
+    def test_24b_fast_tabs_are_all_counted(self):
+        self.load_tab_keys()
+        self.view_command()
+        tmux("select-pane", "-t", self.tui_pane())
+        self.select_row("bravo-work")
+        b = self.sessions["bravo-work"]["pane"]
+        wait_for(lambda: (self.loan() or {}).get("agent") == b, what="loan of bravo")
+        for gap in (0, 0.03, 0.08, 0.15):
+            for n in (2, 3, 4, 2, 3, 4):
+                tmux("select-pane", "-t", self.tui_pane())
+                time.sleep(0.13)  # not in step with the 0.5 s refresh, so some presses land in the middle of one
+                for _ in range(n):
+                    self.press("tab")
+                    time.sleep(gap)
+                time.sleep(0.45)
+                self.assertEqual(self.active_pane(), b if n % 2 else self.tui_pane(), f"{n} tabs {gap}s apart")
+                self.assertEqual((self.loan() or {}).get("agent"), b)
+
     def test_25_an_agent_that_finishes_in_front_of_you_stays_put(self):
         self.load_tab_keys()
         self.view_command()
