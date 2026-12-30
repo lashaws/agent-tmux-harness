@@ -1367,7 +1367,7 @@ def tui(stdscr, cfg: dict) -> None:
     last = 0.0
     errors: list[str] = []
     prev_sel, synced, changed_at, loan_dirty = None, None, 0.0, True
-    footer_help = " tab type in agent (⇧tab back)  ↑↓ move  ⏎ jump  n lane  q quit"
+    footer_help = " tab list ⇄ agent  ↑↓ move  ⏎ jump  n lane  r refresh  q quit"
 
     def sync_loan():
         """Settle the loan: lend the selected live tmux pane while a client is attached to `command` showing the command
@@ -1464,7 +1464,7 @@ def tui(stdscr, cfg: dict) -> None:
             view.move(-1)
         elif ch == ord("n"):
             view.next_lane()
-        elif ch in (9, curses.KEY_RIGHT, ord("l")):  # Tab; Shift-Tab comes back (tmux.conf)
+        elif ch in (9, curses.KEY_RIGHT, ord("l")):  # Tab; in the agent, tmux.conf's Tab comes back
             sync_loan()
             loan = center.loan.read()
             if loan:

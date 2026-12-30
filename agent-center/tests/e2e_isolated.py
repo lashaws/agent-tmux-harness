@@ -9,6 +9,7 @@ import json
 import os
 import pty
 import re
+import shlex
 import signal
 import struct
 import subprocess
@@ -474,7 +475,7 @@ class E2E(unittest.TestCase):
         return tmux("display-message", "-p", "-t", "=command:", "#{pane_id}").strip()
 
     def load_tab_keys(self):
-        lines = [l for l in (HERE.parent / "tmux.conf").read_text().splitlines() if l.startswith(("bind -n BTab ", "bind BTab "))]
+        lines = [l for l in (HERE.parent / "tmux.conf").read_text().splitlines() if l.startswith(("bind -n Tab ", "bind Tab "))]
         self.assertEqual(len(lines), 2)
         conf = self.tmp / "tab-keys.conf"
         conf.write_text("\n".join(["setw -g mode-keys vi", *lines]) + "\n")
@@ -482,56 +483,49 @@ class E2E(unittest.TestCase):
 
     def press(self, key):
         """The bytes iTerm sends, through the real client, so tmux's key tables see them."""
-        os.write(self.client[1], {"tab": b"\t", "shift-tab": b"\x1b[Z", "prefix": b"\x02"}[key])
+        os.write(self.client[1], {"tab": b"\t"}[key])
 
-    def test_24_tab_goes_to_the_agent_and_shift_tab_comes_back(self):
+    def test_24_tab_goes_back_and_forth(self):
         self.load_tab_keys()
         self.view_command()
         tmux("select-pane", "-t", self.tui_pane())  # an earlier test may have left the keyboard in the agent
         self.select_row("bravo-work")
         b = self.sessions["bravo-work"]["pane"]
         wait_for(lambda: (self.loan() or {}).get("agent") == b, what="loan of bravo")
-        for _ in range(2):
+        for _ in range(3):
             self.press("tab")
             wait_for(lambda: self.active_pane() == b, what="keyboard in the agent")
-            self.press("shift-tab")
+            self.press("tab")
             wait_for(lambda: self.active_pane() == self.tui_pane(), what="keyboard in the list")
-        self.press("shift-tab")  # already in the list: nothing moves
-        time.sleep(0.5)
-        self.assertEqual(self.active_pane(), self.tui_pane())
         self.assertIn("bravo-work", self.sel_line())
         self.press("tab")
         wait_for(lambda: self.active_pane() == b, what="keyboard in the agent")
-        self.press("prefix")
-        self.press("shift-tab")  # goes to the agent itself (Claude's mode switch): the keyboard stays there
-        time.sleep(0.5)
-        self.assertEqual(self.active_pane(), b)
         tmux("copy-mode", "-t", b)  # scrolled up in the agent: the key still works
-        self.press("shift-tab")
+        self.press("tab")
         wait_for(lambda: self.active_pane() == self.tui_pane(), what="back to the list from copy mode")
         tmux("send-keys", "-t", b, "-X", "cancel")
 
-    def test_26_shift_tab_reaches_the_program_where_it_should(self):
+    def test_26_the_agent_still_gets_its_keys(self):
+        """(where, what is pressed, the bytes the program must read); the keyboard never leaves the program."""
         self.load_tab_keys()
-        self.view_command()
-        got = self.tmp / "got"
-        reader = f"stty raw -echo; exec dd bs=1 count=3 of={got} 2>/dev/null"
-        # outside `command`: the plain key
-        self.view_home()
-        w = tmux("new-window", "-P", "-F", "#{window_id}", "-t", "home:", reader).strip()
-        self.addCleanup(tmux, "kill-window", "-t", w, check=False)
-        time.sleep(0.5)
-        self.press("shift-tab")
-        wait_for(lambda: got.exists() and got.read_bytes() == b"\x1b[Z", what="Shift-Tab in another session")
-        # inside `command`, in a pane that is not the list: prefix Shift-Tab
-        got.unlink()
-        self.view_command()
-        p = tmux("split-window", "-P", "-F", "#{pane_id}", "-t", "=command:1", reader).strip()
-        self.addCleanup(tmux, "kill-pane", "-t", p, check=False)
-        time.sleep(0.5)
-        self.press("prefix")
-        self.press("shift-tab")
-        wait_for(lambda: got.exists() and got.read_bytes() == b"\x1b[Z", what="prefix Shift-Tab in the command window")
+        paste = b"\x1b[200~a\tb\x1b[201~"
+        for where, sent, want in (("command", b"\x1b[Z", b"\x1b[Z"), ("command", b"\x02\t", b"\t"), ("command", paste, paste),
+                                  ("home", b"\t", b"\t"), ("home", b"\x1b[Z", b"\x1b[Z")):
+            with self.subTest(where=where, sent=sent):
+                got = self.tmp / "got"
+                got.unlink(missing_ok=True)
+                # ?2004h: the program asks for bracketed paste, as Claude and Codex do
+                reader = f"printf '\\033[?2004h'; stty raw -echo; exec dd bs=1 count={len(want)} of={got} 2>/dev/null; sleep 60"
+                self.view_command() if where == "command" else self.view_home()
+                p = tmux(*(("split-window", "-t", "=command:1") if where == "command" else ("new-window", "-t", "home:")),
+                         "-P", "-F", "#{pane_id}", f"sh -c {shlex.quote(reader.replace('exec dd', 'dd'))}").strip()
+                try:
+                    time.sleep(0.5)
+                    os.write(self.client[1], sent)
+                    wait_for(lambda: got.exists() and got.read_bytes() == want, timeout=5, what=f"{want!r} in the program")
+                    self.assertEqual(tmux("display-message", "-p", "-t", f"={where}:", "#{pane_id}").strip(), p)
+                finally:
+                    tmux("kill-pane", "-t", p, check=False)
 
     def test_25_an_agent_that_finishes_in_front_of_you_stays_put(self):
         self.load_tab_keys()
@@ -553,7 +547,7 @@ class E2E(unittest.TestCase):
             self.assertEqual(self.active_pane(), b)
             self.assertIn("bravo-work", self.sel_line())
             time.sleep(0.3)
-        self.press("shift-tab")
+        self.press("tab")
 
     def test_23_new_keys_in_command_create_the_pane_outside_it(self):
         lines = [l for l in (HERE.parent / "tmux.conf").read_text().splitlines()
