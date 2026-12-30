@@ -5,9 +5,20 @@ Exit 0 = allowed (no output). Exit 2 = refused (reason on stderr). Exit 1 = cras
 """
 import json, sys
 from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
 
-bg = SourceFileLoader("bash_guards", str(Path(__file__).resolve().with_name("bash-guards.py"))).load_module()
+
+def _load(name, path):
+    """Import a file that has no .py name. Loader.load_module() is gone in Python 3.15."""
+    loader = SourceFileLoader(name, path)
+    mod = module_from_spec(spec_from_loader(name, loader))
+    sys.modules[name] = mod
+    loader.exec_module(mod)
+    return mod
+
+
+bg = _load("bash_guards", str(Path(__file__).resolve().with_name("bash-guards.py")))
 
 
 def gh_words(seg):

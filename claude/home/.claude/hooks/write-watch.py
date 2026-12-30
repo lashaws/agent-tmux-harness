@@ -19,9 +19,20 @@ import os
 import sys
 import time
 from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
 
-ss = SourceFileLoader("ss", str(Path(os.environ.get("TRY_AGAIN_BIN") or Path(__file__).resolve().parent.parent / "bin") / "session-state")).load_module()
+
+def _load(name, path):
+    """Import a file that has no .py name. Loader.load_module() is gone in Python 3.15."""
+    loader = SourceFileLoader(name, path)
+    mod = module_from_spec(spec_from_loader(name, loader))
+    sys.modules[name] = mod
+    loader.exec_module(mod)
+    return mod
+
+
+ss = _load("ss", str(Path(os.environ.get("TRY_AGAIN_BIN") or Path(__file__).resolve().parent.parent / "bin") / "session-state"))
 
 
 def run(data: dict) -> None:
