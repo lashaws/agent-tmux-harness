@@ -868,6 +868,68 @@ guard("while with timeout allowed", "timeout 60 bash -c 'while true; do sleep 1;
 guard("while with $SECONDS allowed", "end=$((SECONDS+30)); while [ $SECONDS -lt $end ]; do sleep 1; done", 0)
 guard("while with date +%s allowed", "while [ $(date +%s) -lt 5 ]; do sleep 1; done", 0)
 guard("while read allowed", "while IFS= read -r l; do echo $l; done < f", 0)
+# tmux kill commands: the guard only reads the string, nothing here runs tmux
+INCIDENT = """fleet status <manifest> | awk '/running/{print $5}' | while read p; do tmux kill-pane -t "$p"; done"""
+guard("the 2027-01-02 incident command refused", INCIDENT, 2)
+for cmd in ("tmux kill-pane -t -", "tmux kill-pane -t +", "tmux kill-pane -t '!'", "tmux kill-pane -t {previous}",
+            "tmux kill-pane -t '{next}'", "tmux kill-window -t {last}", "tmux kill-window -t home:-", "tmux kill-pane -t home:1.+1",
+            "tmux kill-pane", "tmux kill-pane -a", "tmux kill-pane -t", "tmux kill-pane -t ''", "tmux kill-session -t $s",
+            'tmux kill-pane -t "$(tmux display -p x)"', "tmux kill-pane -t `cat f`", "tmux killp -t -", "tmux killw", "tmux kill-ses",
+            "tmux kill-pane -at-", "cat f | xargs tmux kill-pane -t", "xargs -I{} tmux kill-pane -t {}", "timeout 5 tmux kill-pane -t -",
+            "tmux list-panes \\; kill-pane -t -", "tmux kill-pane -t %1 && tmux kill-pane -t -", "/opt/homebrew/bin/tmux -u kill-pane -t -",
+            "tmux kill-server", "tmux -L default kill-server", "tmux -S /private/tmp/tmux-501/default kill-server",
+            'x=$(tmux kill-server)', 'out=$(tmux kill-pane -t "$p")', 'echo $(tmux kill-server)', 'echo "$(tmux kill-server)"',
+            'x=`tmux kill-server`', 'echo `tmux kill-pane`', 'echo "`tmux kill-server`"', 'r=$(tmux kill-pane)',
+            'echo a#b; tmux kill-server', 'ls $x#; tmux kill-server', 'bash -c "tmux kill-server"', "sh -c 'tmux kill-pane -t -'",
+            "bash -lc 'tmux kill-server'", 'eval "tmux kill-server"', 'xargs -I {} sh -c "tmux kill-pane -t {}"',
+            "find . -exec tmux kill-server \\;", "find . -exec tmux kill-pane -t {} +", "stdbuf -oL tmux kill-server",
+            "nice -n 5 tmux kill-server", "sudo tmux kill-server", "tmux kill-pane -t=", "tmux kill-pane -a -t %3",
+            "tmux kill-window -a -t home:1", "tmux kill-session -a -t work", "tmux -L $SOCK kill-server", 'tmux -S "$TMUX_SOCK" kill-server'):
+    guard(f"refused: {cmd}", cmd, 2)
+for cmd in ("tmux kill-pane -t %12", "tmux kill-pane -t%12", "tmux kill-window -t @3", "tmux kill-window -t home:2",
+            "tmux kill-session -t =my-name", "xargs grep tmux kill-pane < files",
+            "echo x | xargs echo tmux kill-server", 'bash -c "tmux kill-pane -t %1"', "x=$(tmux -L t kill-server)",
+            "echo 'use $(tmux kill-server)'", "ls # $(tmux kill-server)", "tmux -L acc-$$ kill-server",
+            'tmux -L "$SOCK" kill-pane -t %1', "tmux kill-pane -t %12 # old pane", "(tmux kill-pane -t %12)", "tmux list-panes -t $s",
+            "tmux -L test kill-server", "tmux -Ltest kill-pane -t -", "tmux -S /tmp/x.sock kill-server", "tmux -L t ls \\; kill-server",
+            "grep -n 'tmux kill-pane -t -' f", "echo tmux kill-server", 'git commit -m "guard tmux kill-pane -t -"',
+            "grep -E 'kill-pane|kill-server' f"):
+    guard(f"allowed: {cmd}", cmd, 0)
+guard("a # inside a word hides nothing from the other rules", "echo a#b; git add -A", 2)
+guard("a real comment still hides its text", "ls # git add -A", 0)
+guard("a commit message from a heredoc may mention a kill", "git commit -m \"$(cat <<'EOF'\nblock tmux kill-server\nEOF\n)\"", 0)
+guard("a kill after a heredoc inside $( ) is still seen", "x=$(cat <<EOF\ntext\nEOF\ntmux kill-server)", 2)
+# quotes nested inside "$( )" (shlex alone cannot split these)
+NESTED = """echo "$(printf '%s' 'item "#1')\""""
+guard("nested quotes in a substitution parse", NESTED, 0)
+guard("kill before nested quotes still refused", "tmux kill-server; " + NESTED, 2)
+guard(".env read before nested quotes still refused", "cat .env; " + NESTED, 2)
+guard("pr body built by printf allowed", """gh pr create --title t --body "$(printf '%s\\n' '## Title' 'it says "#2"')\"""", 0)
+# shell the scanner must not lose its place in: $'..\'..', a regex `(#`, and the words `case X in` that are not a case
+for filler in (r"""echo "$(echo $'don\'t # x')" """, r"""msg="$(printf $'it\'s #1')" """, r"""echo $'a\'b # c'""",
+               """echo "$([[ a =~ (#) ]]; date)\"""", """x="$(echo case x in y)\"""",
+               """y="$(case "a b" in a) echo 1;; esac)\"""", """y="$(if true; then case $z in (a) echo 1;; b) echo 2;; esac; fi)\""""):
+    guard(f"harmless alone: {filler[:30]}", filler, 0)
+    guard(f"danger after: {filler[:30]}", filler + "\ncat .env", 2)
+    guard(f"danger before: {filler[:30]}", "tmux kill-server; " + filler, 2)
+for name, cmd in (("a pid before a plain string", "echo $$'a\\'; cat .env; echo ' ' #'"),
+                  ("a comment right after $(", "x=$(# it's\ntmux kill-server)"), ("a comment right after (", "(# don't\ncat .env\n)"),
+                  ("words that look like a case, then a comment", 'x="$(echo case x in y)"\n# don\'t\ncat .env'),
+                  ("a case on a quoted subject", 'echo "$(case "a b" in a) :;; esac; tmux kill-server)"'),
+                  ("a case after if", 'echo "$(if case $x in a) true;; *) false;; esac; then tmux kill-server; fi)"'),
+                  ("a case after !", 'echo "$(! case $x in a) :;; esac; tmux kill-server)"'),
+                  ("a case after while", 'echo "$(while case $x in a) false;; esac; do :; done; tmux kill-server)"'),
+                  ("a case in a case", 'echo "$(case $x in a) case $y in b) :;; esac;; c) :;; esac; tmux kill-server)"')):
+    guard(f"danger not hidden by {name}", cmd, 2)
+guard("danger between two case look-alikes", 'x="$(echo case x in y)"\ncat .env\ny="$(case "a b" in a) echo 1;; esac)"', 2)
+guard("kill inside a quoted substitution with nested quotes refused", """echo "$(printf '%s' 'a "#b'; tmux kill-server)\"""", 2)
+guard("case pattern inside a substitution", """echo "$(case $x in a) printf '%s' '"#' ;; esac)\"""", 0)
+guard("kill after a case inside a substitution refused", """echo "$(case $x in a) echo 'y';; esac; tmux kill-server)\"""", 2)
+guard("arithmetic is not a substitution", 'echo "$((1 + (2 * 3)))" "#x"', 0)
+guard("empty words inside sh -c", "sh -c ');'", 0)
+guard("unsplittable sh -c text leaves the command parsed", 'bash -c "echo it\'s"', 0)
+r = subprocess.run([sys.executable, str(BG)], input=json.dumps({"tool_input": {"command": INCIDENT}}), capture_output=True, text=True)
+check("bash-guards.py: tmux refusal says what to do instead", ("fleet close <manifest>" in r.stderr, "%ids" in r.stderr), (True, True))
 check("bash-guards.py: bad stdin exits 1", subprocess.run([sys.executable, str(BG)], input="not json", capture_output=True, text=True).returncode, 1)
 check("bash-guards.py: unbalanced quote exits 1", hook(BG, 'echo "oops'), 1)
 
