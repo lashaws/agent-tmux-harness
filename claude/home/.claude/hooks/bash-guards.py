@@ -3,6 +3,9 @@
 
 Reads the hook JSON on stdin. The command is tokenized with shlex and split into simple commands,
 so each rule judges real command words, not text inside quotes. Heredoc bodies are dropped first.
+The tmux rule also looks inside $(...), backticks, `bash -c`, `eval`, `xargs` and `find -exec`. It guards
+against mistakes, not evasion: `T=tmux; $T ...`, a heredoc piped to sh and a nested `tmux run-shell` or
+`if-shell` are not seen.
 Exit 0 = allowed (no output). Exit 2 = refused (one-paragraph reason on stderr).
 Exit 1 = this hook crashed or got bad input (reason on stderr).
 """
@@ -17,6 +20,21 @@ GIT_VALUE_OPTS = {"-m", "--message", "-F", "--file", "-C", "--reuse-message", "-
 PUSH_VALUE_OPTS = {"-o", "--push-option", "--repo", "--receive-pack", "--exec", "--force-with-lease-value"}
 HEAVY_SEQS = [("npm", "run", "build"), ("pnpm", "run", "build"), ("pnpm", "build"), ("yarn", "build"), ("next", "build"), ("docker", "build")]
 SHELLS = {"sh", "bash", "zsh", "dash", "fish"}
+TMUX_KILLS = ("kill-pane", "kill-window", "kill-session", "kill-server")
+TMUX_KILL_ALIASES = {"killp": "kill-pane", "killw": "kill-window"}
+# wrappers the tmux rule looks behind: (their options that take a value, operands before the command)
+WRAPPERS = {"xargs": ("InLPEsdJRS", 0), "timeout": ("sk", 1), "gtimeout": ("sk", 1), "nice": ("n", 0),
+            "sudo": ("ughpCTrtU", 0), "stdbuf": ("ioe", 0)}
+# a socket name or path that is only a variable or substitution: empty, it may not be the private server meant
+UNSURE_SOCKET = re.compile(r"(\$\{?\w+\}?|\$__sub.*|\$\(.*|`.*)\Z")
+PLACEHOLDER = "$__sub"  # stands for a lifted "$(...)"
+CASE_START, CASE_END = re.compile(r"""case\s+("[^"]*"|'[^']*'|\S+)\s+in(?=\s)"""), re.compile(r"esac(?![\w-])")
+COMMAND_POSITION = re.compile(r"(\A|[;&|(){`\n!]|\b(do|then|else|elif|if|while|until|time))[ \t]*\Z")  # what may stand before a real `case`
+REGEX_BEFORE = re.compile(r"=~[ \t]+\S*\Z")  # in [[ a =~ (#) ]] the `(#` is not a comment
+ANSI_C = re.compile(r"\$'((?:[^'\\]|\\.)*)'", re.S)  # $'...', where \' does not end the string
+TMUX_VALUE_OPTS = "LSfcT"  # tmux's own options (before the subcommand) that take a value
+# a relative target part (-, +, +2, !, ~), a {token}, or a shell variable / substitution
+UNSAFE_TARGET = re.compile(r"[$`{]|(^|[:.])([-+]\d*|!|~)$")
 
 
 class Refuse(Exception):
@@ -35,9 +53,85 @@ def strip_heredocs(cmd):
     return "\n".join(out)
 
 
+def scan_shell(text):
+    """(text ready for shlex, the contents of every outermost $(...) and backtick pair).
+
+    shlex cannot parse quotes nested in "$(...)", so each substitution inside double quotes is replaced by a
+    placeholder that still reads as a variable (with a space if the original had one, so it stays "free text" to
+    the .env rule). Unquoted ones are left in place, where shlex parses them and every rule sees their words.
+    Comments are blanked: a `#` starts one only at the start of a word. $(( )) is arithmetic, not a substitution."""
+    subs, edits = [], []  # edits: (start, end, replacement), in order, never overlapping
+
+    def code(i, closer):
+        depth, cases, quoted = 0, 0, False
+        while i < len(text):
+            c = text[i]
+            if c == "\\":
+                i += 2
+                continue
+            if c == "`" and closer == "`":
+                return i
+            if text.startswith("$((", i):
+                depth += 0 if quoted else 2
+                i += 3
+                continue
+            if c == "`" or text.startswith("$(", i):
+                start, mark = i + (1 if c == "`" else 2), len(edits)
+                end = code(start, "`" if c == "`" else ")")
+                if closer is None:
+                    subs.append(text[start:end])
+                if quoted and end < len(text):
+                    del edits[mark:]
+                    edits.append((i, end + 1, PLACEHOLDER + (" _" if re.search(r"\s", text[i:end]) else "")))
+                i = end
+            elif c == '"':
+                quoted = not quoted
+            elif not quoted:
+                word_start = i == 0 or text[i - 1] in " \t\n;&|()<>`"
+                ansi = ANSI_C.match(text, i)
+                if ansi and text[i - 1:i] != "$":  # not `$$'...'`, a pid and a plain string; shlex has no $'...': give it a plain '...' with the escaped quotes gone
+                    edits.append((i, ansi.end(), "'" + ansi[1].replace("\\'", "_") + "'"))
+                    i = ansi.end()
+                    continue
+                if c == "'":
+                    end = text.find("'", i + 1)
+                    i = len(text) if end < 0 else end
+                elif c == "#" and word_start and not REGEX_BEFORE.search(text[max(0, i - 200):i]):
+                    end = text.find("\n", i)
+                    end = len(text) if end < 0 else end
+                    edits.append((i, end, " " * (end - i)))
+                    i = end
+                    continue
+                elif word_start and CASE_START.match(text, i) and COMMAND_POSITION.search(text[max(0, i - 200):i]):
+                    cases += 1  # its `pattern)` does not close the substitution
+                elif word_start and cases and CASE_END.match(text, i):
+                    cases -= 1
+                elif c == "(":
+                    depth += 1
+                elif c == ")" and depth:
+                    depth -= 1
+                elif c == ")" and closer == ")" and not cases:
+                    return i
+            i += 1
+        return len(text)
+
+    code(0, None)
+    out, at = [], 0
+    for a, b, new in edits:
+        out += [text[at:a], new]
+        at = b
+    return "".join(out) + text[at:], subs
+
+
 def split_commands(cmd):
     """Returns a list of simple commands, each a list of tokens."""
-    lex = shlex.shlex(strip_heredocs(cmd), posix=True, punctuation_chars=";&|\n")
+    return split_stripped(strip_heredocs(cmd))
+
+
+def split_stripped(text):
+    """split_commands for text whose heredoc bodies are already gone (stripping twice eats the lines after `<<`)."""
+    lex = shlex.shlex(scan_shell(text)[0], posix=True, punctuation_chars=";&|\n")
+    lex.commenters = ""  # shlex would cut at a `#` inside a word too; scan_shell has removed the real comments
     lex.whitespace = " \t\r"
     lex.whitespace_split = True
     segs, cur = [], []
@@ -62,7 +156,7 @@ def norm_head(seg):
             seg.pop(0)
         elif w.startswith("$(") and len(w) > 2:
             seg[0] = w[2:]
-        elif w[0] in "({`" and len(w) > 1:
+        elif w[:1] in ("(", "{", "`") and len(w) > 1:
             seg[0] = w[1:]
         else:
             break
@@ -277,10 +371,126 @@ def rule_heavy(segs, procs=None):
         return
 
 
+def unwrap(seg):
+    """The command a wrapper such as xargs, timeout or sudo runs; any other command unchanged."""
+    while seg and Path(seg[0]).name in WRAPPERS:
+        value_opts, operands = WRAPPERS[Path(seg[0]).name]
+        i = 1
+        while i < len(seg) and seg[i].startswith("-"):
+            i += 2 if len(seg[i]) == 2 and seg[i][1] in value_opts else 1
+        seg = norm_head(seg[i + operands:])
+    return seg
+
+
+def inner_commands(seg):
+    """(command strings `sh -c` or `eval` would run, commands `find -exec` would run) for one unwrapped command."""
+    head = Path(seg[0]).name
+    if head == "eval":
+        return [" ".join(seg[1:])], []
+    if head in SHELLS:
+        for i, a in enumerate(seg[1:-1], 1):
+            if a.startswith("-") and not a.startswith("--") and "c" in a:
+                return [seg[i + 1]], []
+    if head == "find":
+        return [], [unwrap(seg[i + 1:]) for i, a in enumerate(seg) if a in ("-exec", "-execdir", "-ok", "-okdir")]
+    return [], []
+
+
+def tmux_parts(seg):
+    """For a `tmux ...` command: (private server?, socket only a variable?, subcommand and args). Else None."""
+    if Path(seg[0]).name != "tmux":
+        return None
+    i, private, unsure = 1, False, False
+    while i < len(seg) and len(seg[i]) > 1 and seg[i].startswith("-"):
+        for j, ch in enumerate(seg[i][1:], 1):
+            if ch in TMUX_VALUE_OPTS:
+                value = seg[i][j + 1:]
+                if not value:
+                    i += 1
+                    value = seg[i] if i < len(seg) else ""
+                if ch in "LS":
+                    private = value != "default" if ch == "L" else not re.search(r"/tmux-[^/]+/default$", value)
+                    unsure = bool(UNSURE_SOCKET.match(value))
+                break
+        i += 1
+    return private, unsure, seg[i:]
+
+
+def tmux_kill_name(word):
+    """The kill command a tmux subcommand word runs (alias or unambiguous prefix), or None."""
+    if word in TMUX_KILL_ALIASES:
+        return TMUX_KILL_ALIASES[word]
+    hits = [k for k in TMUX_KILLS if k.startswith(word)] if word.startswith("kill-") else []
+    return hits[0] if len(hits) == 1 else None
+
+
+def tmux_targets(args):
+    """The values of every -t; a -t with nothing after it gives ""."""
+    out = []
+    for i, a in enumerate(args):
+        if a.startswith("-") and "t" in a[1:]:
+            out.append(a[a.index("t", 1) + 1:] or (args[i + 1] if i + 1 < len(args) else ""))
+    return out
+
+
+def check_tmux_kill(kill, args, private, unsure):
+    hint = ("To close a fleet's panes run `fleet close <manifest> [<step>...]`; otherwise list them "
+            "(`tmux list-panes -a -F '#{pane_id} #{pane_title}'`) and pass literal %ids.")
+    if kill == "kill-server":
+        if private and not unsure:
+            return
+        where = "a socket held only in a variable (empty, it is not the private server you meant)" if unsure else "the default server"
+        raise Refuse(f"Refused: `tmux kill-server` on {where} can end every session running on this Mac. {hint}")
+    if private:
+        return
+    if any(a.startswith("-") and "a" in a[1:].split("t")[0] for a in args):
+        raise Refuse(f"Refused: `tmux {kill} -a` kills every other one, including sessions that are not yours. {hint}")
+    targets = tmux_targets(args)
+    bad = [t for t in targets if not t.lstrip("=") or UNSAFE_TARGET.search(t)]
+    if bad or not targets:
+        what = f"target `{bad[0]}`" if bad and bad[0] else "no target"
+        raise Refuse(f"Refused: `tmux {kill}` with {what} can kill a pane you did not mean (tmux reads `-` as "
+                     f"the previous one, and a variable may hold anything). {hint}")
+
+
+def check_inner(text):
+    """rule_tmux_kill on text held inside the command (a substitution, `sh -c`, `eval`)."""
+    try:
+        rule_tmux_kill(text)
+    except ValueError:
+        pass  # shlex cannot split it: it stays one opaque word, as the outer command (still judged) has it
+
+
+def rule_tmux_kill(text):
+    """`text` is a command with its heredoc bodies already stripped."""
+    for inner in scan_shell(text)[1]:
+        check_inner(inner)
+    server = None  # (private, unsure) of the latest tmux command: `tmux a \; kill-pane` splits into a second segment
+    for seg in split_stripped(text):
+        seg = unwrap(seg)
+        if not seg:
+            continue
+        strings, found = inner_commands(seg)
+        for inner in strings:
+            check_inner(inner)
+        for command in [seg, *found]:
+            parts = tmux_parts(command) if command else None
+            if parts:
+                server, rest = parts[:2], parts[2]
+            elif server is not None and command and (command[0] in TMUX_KILLS or command[0] in TMUX_KILL_ALIASES):
+                rest = command
+            else:
+                continue
+            kill = tmux_kill_name(rest[0]) if rest else None
+            if kill:
+                check_tmux_kill(kill, rest[1:], *server)
+
+
 def judge(cmd, cwd):
     segs = split_commands(cmd)
     for rule in (rule_env, rule_staging, rule_no_verify):
         rule(segs)
+    rule_tmux_kill(strip_heredocs(cmd))
     rule_default_branch(segs, cwd)
     rule_loops(segs, cmd)
     rule_heavy(segs)

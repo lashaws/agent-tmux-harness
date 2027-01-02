@@ -38,6 +38,12 @@ def step(n, *blockers, touches=None):
     return st
 
 
+def pane_of(m, name, command="2.1.0", prompt=None):
+    """pane_info for the pane open_pane made for this step, escaped as tmux reports its start command."""
+    prompt = prompt or fleet.composed_path(m, name)
+    return command, f"\"zsh -lic 'claude -n {name} \\\"\\$(cat {fleet.shlex.quote(str(prompt))})\\\"; exec zsh -l'\""
+
+
 T0 = 1_800_000_000  # fixed "now" for reset times
 OK_USAGE = [("5h", 10.0, T0 + 3600), ("7d", 20.0, T0 + 86400)]
 
@@ -135,7 +141,7 @@ class FleetTest(unittest.TestCase):
             return ""
         with mock.patch.object(fleet, "run", side_effect=fake_run), \
              mock.patch.object(fleet, "session_file", return_value=None), \
-             mock.patch.object(fleet, "pane_alive", return_value=False), \
+             mock.patch.object(fleet, "pane_info", return_value=None), \
              mock.patch.object(fleet, "open_pane", return_value="%2"):
             opened = fleet.release(m, s, "a", [5])
         self.assertEqual(opened, ["b"])
@@ -402,18 +408,18 @@ class MergedLintTest(unittest.TestCase):
         s = fleet.load_state(m)
         s["a"].update(state="running", pane="%1")
         with self.gh("MERGED"), mock.patch.object(fleet, "open_pane", return_value="%2"), \
-             mock.patch.object(fleet, "pane_alive") as alive:
+             mock.patch.object(fleet, "pane_info") as info:
             opened = fleet.merged(m, s, "a", [5])
         self.assertEqual(opened, ["b"])
         self.assertEqual((s["a"]["state"], s["a"]["pane"], s["a"]["prs"]), ("merged", "%1", [5]))
-        alive.assert_not_called()
+        info.assert_not_called()
 
     def test_release_after_merged(self):
         m = fleet.load_manifest(make({"a": step("a")}))
         s = fleet.load_state(m)
         s["a"].update(state="merged", pane="%1", prs=[5])
         with self.gh("MERGED"), mock.patch.object(fleet, "session_file", return_value=None), \
-             mock.patch.object(fleet, "pane_alive", return_value=False):
+             mock.patch.object(fleet, "pane_info", return_value=None):
             fleet.release(m, s, "a", [5])
         self.assertEqual(s["a"]["state"], "released")
 
@@ -605,10 +611,11 @@ class WatchTest(unittest.TestCase):
         self.sent = []
         self.pane_text = IDLE_PANE
         self.cmd = "2.1.346"
+        self.prompt = None  # the prompt file in the pane's start command; None is step a's own
 
     def tmux(self, args, *a, **k):
         if args[:2] == ["tmux", "list-panes"]:
-            return "%1 " + self.cmd + "\n"
+            return "|".join(("%1", *pane_of(self.m, "a", command=self.cmd, prompt=self.prompt))) + "\n"
         if args[:2] == ["tmux", "capture-pane"]:
             return self.pane_text
         if args[:2] == ["tmux", "send-keys"]:
@@ -617,7 +624,7 @@ class WatchTest(unittest.TestCase):
         raise AssertionError(args)
 
     def setup_fleet(self, **kw):
-        m = fleet.load_manifest(make({"a": step("a")}, **kw))
+        m = self.m = fleet.load_manifest(make({"a": step("a")}, **kw))
         s = fleet.load_state(m)
         s["a"].update(state="running", pane="%1")
         mock.patch.object(fleet, "run", side_effect=self.tmux).start()
@@ -703,6 +710,22 @@ class WatchTest(unittest.TestCase):
         self.assertIn("git state", typed[1])
         self.round(m, s, T0 + 300, resume_dead=True)
         self.assertEqual(len([x for x in self.sent if x[0] == "-l"]), 2)  # not resumed again within the gap
+
+    def test_reused_id_is_gone_and_never_read_or_typed_into(self):
+        m, s = self.setup_fleet()
+        self.prompt = "/elsewhere/.fleet-prompts/a.txt"
+        msgs, calls = [], []
+        fleet.log = msgs.append
+        fleet.run.side_effect = lambda args, **k: calls.append(args[1]) or self.tmux(args)
+        for command in ("2.1.346", "zsh"):  # idle-looking (would nudge) and shell (would resume)
+            self.cmd = command
+            for t in (T0, T0 + 3600):
+                out = self.round(m, s, t, resume_dead=True)
+                self.assertIn("ALERT a: dead (pane is gone)", out)
+        self.assertEqual(set(calls), {"list-panes"})
+        self.assertEqual(self.sent, [])
+        self.assertEqual(len(msgs), 4)  # one line per round
+        self.assertIn("pane id %1 now belongs to another pane", msgs[0])
 
     def test_gone_pane_is_dead_and_pending_steps_are_skipped(self):
         m, s = self.setup_fleet()
@@ -913,8 +936,8 @@ class PersonalModeTest(unittest.TestCase):
         s = fleet.load_state(m)
         s["a"].update(state="running", pane="%1")
         with mock.patch.object(fleet, "run", return_value=json.dumps({"state": "MERGED"})), \
-             mock.patch.object(fleet, "session_file", return_value=None), \
-             mock.patch.object(fleet, "pane_alive", return_value=True):
+             mock.patch.object(fleet, "pane_sessions", return_value=[]), \
+             mock.patch.object(fleet, "pane_info", return_value=pane_of(m, "a")):
             with self.assertRaisesRegex(fleet.FleetError, "a has a live pane %1 but no live session record"):
                 fleet.release(m, s, "a", [5])
         self.assertEqual(s["a"]["state"], "running")
@@ -1004,9 +1027,9 @@ class PersonalModeTest(unittest.TestCase):
         m, s = self.ship({"a": sstep("a"), "b": sstep("b", bead="lw-2", blocked=["a"])})
         s["a"].update(state="running", pane="%1")
         r, a = self.stub()
-        with r, a, mock.patch.object(fleet, "session_file", return_value={"sessionId": "x"}), \
+        with r, a, mock.patch.object(fleet, "pane_sessions", return_value=[{"sessionId": "x"}]), \
              mock.patch.object(fleet, "session_state", return_value="working"), \
-             mock.patch.object(fleet, "pane_alive", return_value=True), mock.patch.object(fleet, "relayout"), \
+             mock.patch.object(fleet, "pane_info", return_value=pane_of(m, "a")), mock.patch.object(fleet, "relayout"), \
              mock.patch.object(fleet, "open_pane", return_value="%2"):
             opened = fleet.release(m, s, "a", ["abcdef123456"])
         self.assertEqual(opened, ["b"])
@@ -1112,6 +1135,239 @@ class LsFilesTest(unittest.TestCase):
     def test_non_git_without_repos_is_an_error(self):
         with self.assertRaisesRegex(fleet.FleetError, "not a git work tree"):
             fleet.ls_files(Path(tempfile.mkdtemp()))
+
+
+class CloseTest(unittest.TestCase):
+    """tmux is never run: run, pane_info, relayout and the session readers are all mocked."""
+
+    def setUp(self):
+        self.logged = []
+        fleet.log = self.logged.append
+        self.calls = []
+        self.token = "working"
+        mock.patch.object(fleet, "run", side_effect=lambda a, **k: self.calls.append(a) or "").start()
+        mock.patch.object(fleet, "pane_info", side_effect=lambda p: self.panes.get(p)).start()
+        self.relayout = mock.patch.object(fleet, "relayout").start()
+        self.session = mock.patch.object(fleet, "pane_sessions", return_value=[{"sessionId": "x"}]).start()
+        mock.patch.object(fleet, "session_state", side_effect=lambda sid, cfg: self.token).start()
+        mock.patch.dict(fleet.os.environ, {"TMUX_PANE": "%99"}).start()
+        self.addCleanup(mock.patch.stopall)
+        self.m = fleet.load_manifest(make({n: step(n) for n in "abc"}))
+        self.s = fleet.load_state(self.m)
+        self.s["a"].update(state="running", pane="%1")
+        self.s["b"].update(state="merged", pane="%2")
+        self.panes = {"%1": pane_of(self.m, "a"), "%2": pane_of(self.m, "b", prompt=self.m["_dir"] / ".fleet-prompts" / "b.goal.txt")}
+
+    def kills(self):
+        return [c[-1] for c in self.calls if c[:3] == ["tmux", "kill-pane", "-t"]]
+
+    def test_all_live_panes_closed_states_kept_no_git(self):
+        self.assertEqual(fleet.close(self.m, self.s, []), ["a", "b"])
+        self.assertEqual(self.calls, [["tmux", "kill-pane", "-t", "%1"], ["tmux", "kill-pane", "-t", "%2"]])
+        saved = fleet.load_state(self.m)
+        self.assertEqual([(saved[n]["state"], saved[n]["pane"]) for n in "ab"], [("running", None), ("merged", None)])
+        self.assertIn("closed pane %1 of a", self.logged)
+        self.relayout.assert_called_once_with("home:1", check=False)
+
+    def test_named_step_only(self):
+        fleet.close(self.m, self.s, ["b"])
+        self.assertEqual(self.kills(), ["%2"])
+
+    def test_unknown_step_closes_nothing(self):
+        with self.assertRaisesRegex(fleet.FleetError, "unknown step ghost"):
+            fleet.close(self.m, self.s, ["a", "ghost"])
+        self.assertEqual(self.kills(), [])
+
+    def test_named_step_without_live_pane_fails_but_others_close(self):
+        del self.panes["%1"]
+        with self.assertRaisesRegex(fleet.FleetError, "a: pane %1 is not alive; c: no pane recorded"):
+            fleet.close(self.m, self.s, ["a", "b", "c"])
+        self.assertEqual(self.kills(), ["%2"])
+
+    def test_bad_recorded_pane_is_an_error(self):
+        for bad in ("-", "", "%1x", "home:1", 3):
+            self.s["a"]["pane"] = bad
+            with self.assertRaisesRegex(fleet.FleetError, "a: recorded pane .* is not a %<number> id"):
+                fleet.close(self.m, self.s, ["a"])
+        self.assertEqual(self.kills(), [])
+
+    def test_own_pane_refused(self):
+        with mock.patch.dict(fleet.os.environ, {"TMUX_PANE": "%1"}):
+            with self.assertRaisesRegex(fleet.FleetError, "a: pane %1 is the one running"):
+                fleet.close(self.m, self.s, [])
+        self.assertEqual(self.kills(), ["%2"])
+
+    def test_waiting_on_lashaw_refused(self):
+        self.token = "👤 waiting on you"
+        with self.assertRaisesRegex(fleet.FleetError, "a is waiting on Lashaw.*b is waiting on Lashaw"):
+            fleet.close(self.m, self.s, [])
+        self.assertEqual(self.kills(), [])
+        self.assertEqual(self.s["a"]["pane"], "%1")
+
+    def test_no_session_record_while_claude_runs_refused(self):
+        self.session.return_value = []
+        for worktree in (True, False):
+            self.m["_worktree"] = worktree
+            with self.assertRaisesRegex(fleet.FleetError, "no live session record"):
+                fleet.close(self.m, self.s, ["a"])
+        self.assertEqual(self.kills(), [])
+
+    def test_reused_id_named_is_an_error(self):
+        self.panes["%1"] = ("Python", '"/x/agent-center run"')
+        with self.assertRaisesRegex(fleet.FleetError, "a: pane id %1 now belongs to another pane"):
+            fleet.close(self.m, self.s, ["a"])
+        self.assertEqual(self.kills(), [])
+        self.assertEqual(self.s["a"]["pane"], "%1")
+
+    def test_reused_id_unnamed_is_skipped_with_one_line(self):
+        self.panes["%1"] = ("zsh", "")
+        self.assertEqual(fleet.close(self.m, self.s, []), ["b"])
+        self.assertEqual(self.kills(), ["%2"])
+        self.assertEqual(len([l for l in self.logged if l.startswith("skipped a: pane id %1")]), 1)
+
+    def test_same_step_name_in_another_manifest_is_not_ours(self):
+        other = fleet.load_manifest(make({"a": step("a")}))
+        self.panes["%1"] = pane_of(other, "a")
+        with self.assertRaisesRegex(fleet.FleetError, "another pane"):
+            fleet.close(self.m, self.s, ["a"])
+        self.assertEqual(self.kills(), [])
+
+    def test_exited_to_shell_without_record_closes(self):
+        self.session.return_value = []
+        for shell in ("zsh", "bash", "sh"):
+            self.s["a"]["pane"] = "%1"
+            self.panes["%1"] = pane_of(self.m, "a", command=shell)
+            self.assertEqual(fleet.close(self.m, self.s, ["a"]), ["a"])
+        self.assertEqual(self.kills(), ["%1"] * 3)
+
+    def test_release_with_reused_id_kills_nothing_and_releases(self):
+        self.panes["%1"] = ("Python", '"/x/agent-center run"')
+        with mock.patch.object(fleet, "verify_merged"), mock.patch.object(fleet, "launch", return_value=[]):
+            fleet.release(self.m, self.s, "a", [5])
+        self.assertEqual(self.kills(), [])
+        self.assertEqual(self.s["a"]["state"], "released")
+        self.assertTrue(any("pane id %1 now belongs to another pane" in l for l in self.logged))
+        self.relayout.assert_not_called()
+
+    def test_release_bad_recorded_pane_is_an_error(self):
+        self.s["a"]["pane"] = "-"
+        with mock.patch.object(fleet, "verify_merged"):
+            with self.assertRaisesRegex(fleet.FleetError, "not a %<number> id"):
+                fleet.release(self.m, self.s, "a", [5])
+        self.assertEqual(self.kills(), [])
+
+    def test_pane_info_reads_the_listed_pane_only(self):
+        mock.patch.stopall()
+        with mock.patch.object(fleet, "run", return_value='%1|zsh|\n%12|2.1.0|"a | b"\n'):
+            self.assertEqual(fleet.pane_info("%12"), ("2.1.0", '"a | b"'))
+            self.assertEqual(fleet.pane_info("%1"), ("zsh", ""))
+            self.assertIsNone(fleet.pane_info("%2"))
+
+    def records(self, *records):
+        """Real session records of live processes (this one) in a throwaway config dir, read by the real lookup."""
+        mock.patch.stopall()
+        self.m["_cfg"] = Path(tempfile.mkdtemp())
+        (self.m["_cfg"] / "sessions").mkdir()
+        for i, r in enumerate(records):
+            (self.m["_cfg"] / "sessions" / f"{i}.json").write_text(json.dumps({"pid": fleet.os.getpid(), "sessionId": str(i), **r}))
+        mock.patch.object(fleet, "run", side_effect=lambda a, **k: self.calls.append(a) or "").start()
+        mock.patch.object(fleet, "pane_info", side_effect=lambda p: self.panes.get(p)).start()
+        mock.patch.object(fleet, "session_state", side_effect=lambda sid, cfg: "👤 waiting on you" if sid == "0" else "working").start()
+
+    def test_renamed_waiting_session_is_found_by_its_pane(self):
+        self.records({"name": "renamed", "tmux": "home:@0.%1"})
+        with self.assertRaisesRegex(fleet.FleetError, "waiting on Lashaw"):
+            fleet.close(self.m, self.s, ["a"])
+        self.assertEqual(self.kills(), [])
+
+    def test_renamed_session_without_a_pane_field_refused(self):
+        self.records({"name": "renamed"})
+        with self.assertRaisesRegex(fleet.FleetError, "no live session record"):
+            fleet.close(self.m, self.s, ["a"])
+        self.assertEqual(self.kills(), [])
+
+    def test_same_name_elsewhere_is_not_the_one_checked(self):
+        self.records({"name": "x", "tmux": "home:@0.%1"}, {"name": "a", "tmux": "home:@0.%50"})
+        with self.assertRaisesRegex(fleet.FleetError, "waiting on Lashaw"):
+            fleet.close(self.m, self.s, ["a"])
+        self.records({"name": "a", "tmux": "home:@0.%50"})  # only the one elsewhere: nothing vouches for %1
+        with self.assertRaisesRegex(fleet.FleetError, "no live session record"):
+            fleet.close(self.m, self.s, ["a"])
+        self.assertEqual(self.kills(), [])
+
+    def test_release_finds_a_renamed_waiting_session_by_its_pane(self):
+        self.records({"name": "renamed", "tmux": "home:@0.%1"})
+        with mock.patch.object(fleet, "verify_merged"):
+            with self.assertRaisesRegex(fleet.FleetError, "waiting on Lashaw"):
+                fleet.release(self.m, self.s, "a", [5])
+        self.assertEqual(self.kills(), [])
+
+    def test_release_refuses_your_own_pane(self):
+        with mock.patch.dict(fleet.os.environ, {"TMUX_PANE": "%1"}), mock.patch.object(fleet, "verify_merged"):
+            with self.assertRaisesRegex(fleet.FleetError, "is the one running this command"):
+                fleet.release(self.m, self.s, "a", [5])
+        self.assertEqual(self.kills(), [])
+
+    def test_main_passes_names_and_rejects_flags(self):
+        path = str(self.m["_path"])
+        with mock.patch.object(fleet, "close") as c:
+            fleet.main(["close", path, "a", "b"])
+            self.assertEqual(c.call_args[0][2], ["a", "b"])
+            with self.assertRaisesRegex(fleet.FleetError, "usage: fleet close"):
+                fleet.main(["close", path, "--dry-run"])
+            c.assert_called_once()
+
+
+class TuiSessionTest(unittest.TestCase):
+    """No pane is ever opened in agent-center's session; manifests that already point there can still finish."""
+    BAD = ("command:w10-qt", "=command:w10-gmail", "command", "=command")
+
+    def setUp(self):
+        self.logged = []
+        fleet.log = self.logged.append
+        self.open = mock.patch.object(fleet, "open_pane", side_effect=AssertionError("opened a pane")).start()
+        self.addCleanup(mock.patch.stopall)
+
+    def manifest(self, window):
+        p = make({"a": step("a"), "b": step("b", {"step": "a", "why": "its code"})})
+        man = json.loads(p.read_text())
+        man["window"] = window
+        p.write_text(json.dumps(man))
+        return p
+
+    def test_lint_and_launch_refuse_every_form(self):
+        for window in self.BAD:
+            p = str(self.manifest(window))
+            for argv in (["lint", p], ["launch", p], ["launch", p, "--legacy-ok"], ["launch", p, "--legacy-ok", "--dry-run"]):
+                with self.assertRaisesRegex(fleet.FleetError, "belongs to agent-center.*home:1"):
+                    fleet.main(argv)
+        self.open.assert_not_called()
+
+    def test_other_windows_pass(self):
+        for window in ("home:1", "commands:1", "home:command"):
+            self.assertEqual(fleet.window_problems(window), [])
+
+    def test_release_and_merged_still_work_and_open_nothing(self):
+        m = fleet.load_manifest(self.manifest("command:w10-qt"))
+        s = fleet.load_state(m)
+        s["a"].update(state="running", pane="%1")
+        with mock.patch.object(fleet, "verify_merged"), mock.patch.object(fleet, "pane_info", return_value=None), \
+                mock.patch.object(fleet, "session_file", return_value=None), mock.patch.object(fleet, "run", return_value=""):
+            self.assertEqual(fleet.merged(m, s, "a", [5]), [])
+            self.assertEqual(fleet.release(m, s, "a", [5]), [])
+        self.assertEqual((s["a"]["state"], s["b"]["state"]), ("released", "pending"))
+        self.assertTrue(any(l.startswith("not opening b: window 'command:w10-qt'") for l in self.logged))
+
+    def test_status_mark_close_and_watch_still_work(self):
+        p = str(self.manifest("command:w10-qt"))
+        with mock.patch.object(fleet, "evaluate", return_value=([], [])), mock.patch("sys.stdout", new=io.StringIO()):
+            fleet.main(["status", p])
+        fleet.main(["mark", p, "a", "done"])
+        with mock.patch.object(fleet, "close") as close, mock.patch.object(fleet, "watch") as watch:
+            fleet.main(["close", p])
+            fleet.main(["watch", p, "--once"])
+        close.assert_called_once()
+        watch.assert_called_once()
 
 
 class DefaultAccountTest(unittest.TestCase):

@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -914,6 +915,32 @@ class TestDetachOnDestroy(Patched):
         self.assertIn(("set-option", "-p", "-t", "%42", "@agent_center_tui", "1"), fake.calls)
 
 
+class TestRelayoutHooks(unittest.TestCase):
+    """The shell command of each tmux.conf relayout hook, run with sh (what tmux run-shell does)."""
+
+    def hooks(self):
+        found = re.findall(r"run-shell -b '([^']*agent-center relayout[^']*)'", (HERE.parent / "tmux.conf").read_text())
+        self.assertEqual(len(found), 5)
+        return [re.sub(r"#\{\w+\}", "@0", c) for c in found]  # tmux expands formats before sh sees the command
+
+    def sh(self, cmd, path):
+        return subprocess.run(["/bin/sh", "-c", cmd], env={"PATH": path}, capture_output=True, text=True)
+
+    def test_not_installed_is_a_quiet_exit_zero(self):
+        empty = tempfile.mkdtemp()
+        for cmd in self.hooks():
+            p = self.sh(cmd, empty)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "", ""), cmd)
+
+    def test_a_failure_keeps_its_code_and_prints_the_reason_on_stdout(self):
+        d = Path(tempfile.mkdtemp())
+        (d / "agent-center").write_text("#!/bin/sh\necho why-it-failed >&2\nexit 1\n")
+        (d / "agent-center").chmod(0o755)
+        for cmd in self.hooks():
+            p = self.sh(cmd, str(d))
+            self.assertEqual((p.returncode, p.stdout), (1, "why-it-failed\n"), cmd)
+
+
 class TestSocketOverride(unittest.TestCase):
     def test_argv(self):
         import unittest.mock as mock
@@ -1418,6 +1445,38 @@ class TestLayouts(Patched):
             self.assertEqual(ac.cmd_relayout("@404"), 0)
         rw.assert_not_called()
         self.assertEqual([c[0] for c in fake.calls], ["list-windows"])
+
+    def relayout_with_panes(self, sessions, tui_list, exists=False):
+        """cmd_relayout("@0") against a fake server with one pane per session; `list-panes -s` answers `tui_list`."""
+        import unittest.mock as mock
+        d = Path(tempfile.mkdtemp())
+        (d / "c.json").write_text("{}")
+        lines = "".join(f"%{i}\t@{i}\t{name}\n" for i, name in enumerate(sessions))
+
+        def list_panes(a):
+            if "-s" not in a:
+                return lines
+            if isinstance(tui_list, Exception):
+                raise tui_list
+            return tui_list
+        fake = self.patch_tmux({"list-windows": "@0\n", "list-panes": list_panes, "display-message": "\t\t50\n"})
+        with mock.patch.dict(os.environ, {"AGENT_CENTER_CONFIG": str(d / "c.json")}), \
+                mock.patch.object(ac, "command_session_exists", lambda: exists):
+            return ac.cmd_relayout("@0"), fake.calls
+
+    GONE = RuntimeError("tmux list-panes -s -t =command: can't find window: command")
+
+    def test_cmd_relayout_on_a_fresh_server_without_a_command_session_exits_zero(self):
+        rc, calls = self.relayout_with_panes(["home"], self.GONE)
+        self.assertEqual(rc, 0)
+        self.assertFalse([c for c in calls if "-s" in c])  # no command session: never asked for its panes
+
+    def test_cmd_relayout_exits_zero_when_the_command_session_goes_away_mid_run(self):
+        self.assertEqual(self.relayout_with_panes(["command"], self.GONE, exists=False)[0], 0)
+
+    def test_cmd_relayout_still_fails_on_a_real_tmux_error(self):
+        with self.assertRaisesRegex(RuntimeError, "boom"):
+            self.relayout_with_panes(["command"], RuntimeError("boom"), exists=True)
 
     def test_cmd_relayout_reads_only_the_layouts_of_the_config(self):
         import unittest.mock as mock

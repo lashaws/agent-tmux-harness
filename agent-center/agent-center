@@ -1593,7 +1593,14 @@ def cmd_relayout(window: str) -> int:
         return 0  # deliberate skip: the window closed along with its last pane (display -p exits 0 even then)
     cfg = load_relayout_config()
     panes = list_panes()
-    if any(panes[p]["window"] == window for p, dead in tui_panes() if not dead and p in panes):
+    tuis = []  # no `command` session is normal here (tmux hooks fire before `ensure` has made it)
+    if any(i["session"] == COMMAND_SESSION for i in panes.values()):
+        try:
+            tuis = tui_panes()
+        except RuntimeError:
+            if command_session_exists():  # still there, so the failure is real
+                raise
+    if any(panes[p]["window"] == window for p, dead in tuis if not dead and p in panes):
         relayout_command_window(cfg["list_width"], window)
         return 0
     relayout_window(window, cfg["layouts"])

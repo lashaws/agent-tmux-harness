@@ -6,7 +6,9 @@
                                              --legacy-ok), then open every pending step whose
                                              blockers are all merged/released and that passes the
                                              launch checks (below). --dry-run also prints the last
-                                             15 lines of the first composed prompt.
+                                             15 lines of the first composed prompt. A `window` in tmux session
+                                             `command` (agent-center's) is refused, and `merged`/`release` open
+                                             nothing there.
   fleet merged  <manifest> <name> <pr|sha>... verify each PR is MERGED (merge_check "ship": each sha is on main and the bead is closed "Merged"), mark the step `merged` (this
                                              unblocks its dependents), keep its pane and worktree,
                                              record the PRs, then launch whatever is now unblocked
@@ -18,6 +20,13 @@
                                              on Lashaw (👤), kill its pane, git-tidy, mark released,
                                              then launch whatever is now unblocked (works on a
                                              step already marked merged)
+  fleet close   <manifest> [<name>...]       kill the panes recorded for the named steps (none named: every
+                                             step whose pane is alive); marks nothing and does no git work.
+                                             Refuses your own pane, a session in the pane (or named for the step)
+                                             waiting on Lashaw (👤), and a pane running something other than a
+                                             shell with no session record. Use it instead of `tmux kill-pane` loops.
+                                             It and `release` kill a pane only if its start command reads this
+                                             step's .fleet-prompts file (pane ids restart with the tmux server).
   fleet status  <manifest>                   table of steps, with why each ready step is held, and
                                              the deferred relaunch time if one is set
   fleet mark    <manifest> <name> <state>    manual override (pending|running|done|merged|released|failed)
@@ -29,7 +38,8 @@
                                              points at backlog.md). Dead or stuck -> ALERT line (dead: with the
                                              `claude --resume` command; --resume-dead runs it and sends a /goal).
                                              Waiting on Lashaw -> one NOTE. One summary line per round.
-                                             --dry-run prints what it would send and saves nothing.
+                                             --dry-run prints what it would send and saves nothing. A recorded id that
+                                             now belongs to another pane counts as gone: nothing is read or typed.
   fleet backlog   <manifest>                 open and claimed items of backlog.md beside the manifest
                                              (`- [ ] B<n> ...` open, `- [~] B<n> (claimed by <step>) ...`, `- [x] ...` done)
   fleet claim     <manifest> <item> <step>   mark an open item claimed by <step>
@@ -129,11 +139,13 @@ AUTOCOMPACT_RE = re.compile(r"(auto|[1-9]\d\dk)\Z")
 STATES = ("pending", "running", "done", "merged", "released", "failed")
 UNBLOCKS = ("merged", "released")
 MAX_PANES = 9
+TUI_SESSION = "command"  # the agent-center's tmux session: only its TUI and stage live there
 DENVER = ZoneInfo("America/Denver")
 DEFAULT_CONFIG_DIR = "~/.claude-work"
 MERGE_CHECKS = ("gh", "ship")
 BD_CWD = Path.home() / "life-wiki" / "wiki"  # bd finds its database from here
 SHA_RE = re.compile(r"[0-9a-f]{7,40}\Z")
+PANE_RE = re.compile(r"%[0-9]+\Z")
 DEFAULT_MAX_RUNNING = 8
 DEFAULT_GATES = {"usage_5h": 80, "usage_7d": 90, "max_waiting": 2, "load_per_cpu": 0.8, "min_free_gb": 2, "idle_nudge_min": 10}
 GOAL_LIMIT = 3800  # Claude Code caps a /goal condition at 4000 characters
@@ -223,10 +235,17 @@ def model_problems(steps):
             for n, st in steps.items() if not st.get("model")]
 
 
+def window_problems(window):
+    """A message if fleet would open panes in the agent-center's session (`command`, `command:...`, `=command:...`)."""
+    if str(window).split(":")[0].removeprefix("=") != TUI_SESSION:
+        return []
+    return [f"window {window!r} is in tmux session `{TUI_SESSION}`, which belongs to agent-center; use \"window\": \"home:1\""]
+
+
 def lint_problems(steps, man=None):
     """Messages for edges without a why, unknown steps and cycles (empty when clean).
-    With the manifest, also its personal-mode keys (mode_problems)."""
-    out = (mode_problems(steps, man) if man is not None else []) + model_problems(steps)
+    With the manifest, also its window and personal-mode keys (window_problems, mode_problems)."""
+    out = (window_problems(man.get("window", "")) + mode_problems(steps, man) if man is not None else []) + model_problems(steps)
     for name, st in steps.items():
         if st.get("model") not in (None, *MODELS):
             out.append(f"{name}: model {st['model']!r} is not one of {', '.join(MODELS)}")
@@ -676,6 +695,12 @@ def launch(m, s, dry=False, legacy_ok=False, rules=True, wait=time.sleep):
         s.pop("deferred")
         if not dry:
             save_state(m, s)
+    bad = window_problems(m["window"])
+    if bad:  # reached from merged/release on an older manifest: they finish, but nothing new opens there
+        ready = [n for n in m["steps"] if s[n]["state"] == "pending" and not outstanding(m, s, n)]
+        if ready:
+            log(f"not opening {', '.join(ready)}: {bad[0]}, then run `fleet launch`")
+        return []
     admitted, held = evaluate(m, s)
     for name in admitted:
         prompt_file = m["_dir"] / m["steps"][name]["prompt"]
@@ -688,7 +713,7 @@ def launch(m, s, dry=False, legacy_ok=False, rules=True, wait=time.sleep):
                 print(f"[dry-run] last 15 lines of the composed prompt for {name}:")
                 print("\n".join(text.splitlines()[-15:]))
         else:
-            composed = m["_dir"] / ".fleet-prompts" / f"{name}.txt"
+            composed = composed_path(m, name)
             composed.parent.mkdir(exist_ok=True)
             composed.write_text(text)
             pane_file = pane_prompt_file(m, name, text, composed)
@@ -717,22 +742,32 @@ def launch(m, s, dry=False, legacy_ok=False, rules=True, wait=time.sleep):
     return opened
 
 
-def session_file(name, cfg):
-    """The newest live session record whose name is `name`, or None."""
-    found = []
+def live_sessions(cfg):
+    """(mtime, record) of every session record in the config dir whose process is alive."""
     for p in (cfg / "sessions").glob("*.json"):
         try:
             d = json.loads(p.read_text())
         except json.JSONDecodeError:
             continue  # mid-write; a live session rewrites it whole
-        if d.get("name") != name:
-            continue
         try:
             os.kill(int(d["pid"]), 0)
         except ProcessLookupError:
             continue  # leftover file of a dead session
-        found.append((p.stat().st_mtime, d))
+        yield p.stat().st_mtime, d
+
+
+def session_file(name, cfg):
+    """The newest live session record whose name is `name`, or None."""
+    found = [f for f in live_sessions(cfg) if f[1].get("name") == name]
     return max(found, key=lambda f: f[0])[1] if found else None
+
+
+def pane_sessions(name, pane, cfg):
+    """Live records of the session(s) in a pane: those whose `tmux` field ("home:@0.%5") ends in its id, whatever
+    their name. Failing that, records named `name` that say nothing about a pane (one naming another pane is elsewhere)."""
+    live = [d for _, d in sorted(live_sessions(cfg), key=lambda f: f[0], reverse=True)]
+    return ([d for d in live if str(d.get("tmux") or "").rsplit(".", 1)[-1] == pane]
+            or [d for d in live if d.get("name") == name and not d.get("tmux")])
 
 
 def session_by_name(name, cfg):
@@ -753,9 +788,37 @@ def session_state(session_id, cfg):
                env=dict(os.environ, CLAUDE_CONFIG_DIR=str(cfg))).strip()
 
 
-def pane_alive(pane):
-    # `tmux display -t <gone pane>` falls back to the current pane, so list instead.
-    return pane in run(["tmux", "list-panes", "-a", "-F", "#{pane_id}"]).split()
+def tmux_panes():
+    """{pane id: (current command, start command)} for every tmux pane."""
+    out = {}
+    for line in run(["tmux", "list-panes", "-a", "-F", "#{pane_id}|#{pane_current_command}|#{pane_start_command}"]).splitlines():
+        pid, command, start = line.split("|", 2)
+        out[pid] = (command, start)
+    return out
+
+
+def pane_info(pane):
+    """(current command, start command) of a live pane, else None."""
+    return tmux_panes().get(pane)  # `tmux display -t <gone pane>` falls back to the current pane, so list instead
+
+
+def composed_path(m, name):
+    return m["_dir"] / ".fleet-prompts" / f"{name}.txt"
+
+
+def pane_runs_step(m, name, start):
+    """True if a pane's start command is one open_pane built for this manifest's step: it holds
+    $(cat <its composed prompt or goal file>). Backslashes are dropped on both sides because tmux escapes
+    the command it reports. A pane id alone proves nothing: ids restart at %0 with the tmux server."""
+    composed = composed_path(m, name)
+    plain = start.replace("\\", "")
+    return any(f"$(cat {shlex.quote(str(p))})".replace("\\", "") in plain
+               for p in (composed, composed.with_name(f"{name}.goal.txt")))
+
+
+def check_pane_id(pane):
+    if not (isinstance(pane, str) and PANE_RE.match(pane)):
+        raise FleetError(f"recorded pane {pane!r} is not a %<number> id")
 
 
 def is_ancestor(repo, sha, branch="main"):
@@ -808,22 +871,96 @@ def merged(m, s, name, prs):
     return launch(m, s)
 
 
+def refuse_if_waiting(m, name, pane, alive):
+    """Raise if the step's session waits on Lashaw, or (worktree:false) a live pane's session cannot be checked.
+    A live pane's session is found by pane first (pane_sessions), so a renamed one still counts."""
+    if alive:
+        sessions = pane_sessions(name, pane, m["_cfg"])
+    else:
+        sessions = [s for s in [session_file(name, m["_cfg"])] if s]
+    if not sessions and alive and not m["_worktree"]:  # by-name lookup is new in worktree:false mode; defaults unchanged
+        raise FleetError(f"{name} has a live pane {pane} but no live session record named {name} in "
+                         f"{m['_cfg']}/sessions; cannot check whether it waits on Lashaw; nothing changed")
+    for sess in sessions:
+        refuse_session(m, name, sess)
+
+
+def refuse_session(m, name, sess):
+    token = session_state(sess["sessionId"], m["_cfg"])
+    if token.startswith("👤"):
+        raise FleetError(f"{name} is waiting on Lashaw ({token}); nothing changed")
+
+
+def close(m, s, names):
+    """Kill the recorded panes of the named steps (none named: every step with a live pane). Step states are
+    left alone; a closed pane's id is cleared so a reused id is never killed later."""
+    unknown = [n for n in names if n not in m["steps"]]
+    if unknown:
+        raise FleetError(f"unknown step {', '.join(unknown)}; nothing closed")
+    closed, failed = [], []
+    for name in names or m["steps"]:
+        pane = s[name]["pane"]
+        try:
+            if pane is None:
+                if names:
+                    raise FleetError("no pane recorded")
+                continue
+            check_pane_id(pane)
+            info = pane_info(pane)
+            if info is None:
+                if names:
+                    raise FleetError(f"pane {pane} is not alive")
+                continue
+            command, start = info
+            if not pane_runs_step(m, name, start):
+                other = f"pane id {pane} now belongs to another pane (its start command does not read this step's prompt)"
+                if names:
+                    raise FleetError(other)
+                log(f"skipped {name}: {other}")
+                continue
+            if pane == os.environ.get("TMUX_PANE"):
+                raise FleetError(f"pane {pane} is the one running this command")
+            sessions = pane_sessions(name, pane, m["_cfg"])
+            # a plain shell means claude exited, so a missing session record has nobody waiting behind it
+            if not sessions and command not in ("zsh", "bash", "sh"):
+                raise FleetError(f"pane {pane} is running {command} and no live session record matches it or {name}; "
+                                 f"cannot check whether it waits on Lashaw")
+            for sess in sessions:
+                refuse_session(m, name, sess)
+            run(["tmux", "kill-pane", "-t", pane])
+        except FleetError as e:
+            failed.append(f"{name}: {e}")
+            continue
+        s[name]["pane"] = None
+        save_state(m, s)
+        log(f"closed pane {pane} of {name}")
+        closed.append(name)
+    if closed:
+        relayout(m["window"], check=False)  # cosmetic; the window may be gone
+    elif not failed:
+        log("no live panes to close")
+    if failed:
+        raise FleetError("could not close " + "; ".join(failed))
+    return closed
+
+
 def release(m, s, name, prs, no_pr=False):
     if name not in m["steps"]:
         raise FleetError(f"unknown step {name}")
     if not prs and not no_pr:
         raise FleetError("release needs at least one " + ("sha" if m["_ship"] else "PR number") + ", or --no-pr")
     verify_merged(m, name, prs)
-    sess = session_file(name, m["_cfg"])
     pane = s[name]["pane"]
-    alive = bool(pane and pane_alive(pane))
-    if sess is None and alive and not m["_worktree"]:  # by-name lookup is new in worktree:false mode; defaults unchanged
-        raise FleetError(f"{name} has a live pane {pane} but no live session record named {name} in "
-                         f"{m['_cfg']}/sessions; cannot check whether it waits on Lashaw; nothing changed")
-    if sess is not None:
-        token = session_state(sess["sessionId"], m["_cfg"])
-        if token.startswith("👤"):
-            raise FleetError(f"{name} is waiting on Lashaw ({token}); nothing changed")
+    info = None
+    if pane is not None:
+        check_pane_id(pane)
+        info = pane_info(pane)
+    alive = bool(info and pane_runs_step(m, name, info[1]))
+    if info and not alive:
+        log(f"pane id {pane} now belongs to another pane, so {name}'s pane is gone; not killing")
+    if alive and pane == os.environ.get("TMUX_PANE"):
+        raise FleetError(f"pane {pane} of {name} is the one running this command; nothing changed")
+    refuse_if_waiting(m, name, pane, alive)
     if alive:
         run(["tmux", "kill-pane", "-t", pane])
         relayout(m["window"], check=False)  # cosmetic; the window may be gone
@@ -887,15 +1024,6 @@ def classify_pane(text, command):
     return "idle", ""
 
 
-def tmux_panes():
-    """{pane id: current command} for every tmux pane."""
-    out = {}
-    for line in run(["tmux", "list-panes", "-a", "-F", "#{pane_id} #{pane_current_command}"]).splitlines():
-        pid, _, cmd = line.partition(" ")
-        out[pid] = cmd
-    return out
-
-
 def newest_session_id(name, cfg, worktree=True):
     """Session id of the newest jsonl of a step's worktree project, or None. Without a worktree: the
     newest session named `name` in the config dir's sessions/*.json."""
@@ -952,10 +1080,15 @@ def watch_round(m, s, dry=False, resume_dead=False, wait=time.sleep, clock=time.
             continue
         w = v.setdefault("watch", {"last_working": None, "idle_since": None, "nudged": None, "noted_waiting": False, "resumed": None})
         pane = v["pane"]
-        if pane not in panes:
+        command, start = panes.get(pane, (None, None))
+        ours = command is not None and pane_runs_step(m, name, start)
+        if command is not None and not ours:
+            log(f"{name}: pane id {pane} now belongs to another pane (its start command does not read this step's prompt); "
+                f"treating it as gone, nothing read or typed")
+        if not ours:
             cls, detail = "dead", "pane is gone"
         else:
-            cls, detail = classify_pane(run(["tmux", "capture-pane", "-p", "-t", pane]), panes[pane])
+            cls, detail = classify_pane(run(["tmux", "capture-pane", "-p", "-t", pane]), command)
         counts.setdefault(cls, []).append(name)
         if cls == "working":
             w.update(last_working=t, idle_since=None, nudged=None)
@@ -978,7 +1111,7 @@ def watch_round(m, s, dry=False, resume_dead=False, wait=time.sleep, clock=time.
         elif cls == "dead":
             cmd = resume_command(m, name)
             print(f"ALERT {name}: dead ({detail}); " + (f"resume: {cmd}" if cmd else "no session transcript found to resume"))
-            if resume_dead and pane in panes and cmd and not (w["resumed"] and t - w["resumed"] < RESUME_GAP):
+            if resume_dead and ours and cmd and not (w["resumed"] and t - w["resumed"] < RESUME_GAP):
                 goal = (f"/goal Fleet watch resumed you after your session died. First re-check git state (git status, "
                         f"git log, open PRs for your branch), then finish fleet step {name} as briefed in {brief_file(m, name)}.")
                 assert len(goal) < 600
@@ -1068,7 +1201,7 @@ def main(argv):
     flags = {a for a in argv if a.startswith("--")}
     args = [a for a in argv if not a.startswith("--")]
     cmd = args[0] if args else ""
-    if cmd not in ("launch", "release", "merged", "lint", "status", "mark", "watch", "backlog", "claim", "done-item") or len(args) < 2:
+    if cmd not in ("launch", "release", "merged", "lint", "status", "mark", "close", "watch", "backlog", "claim", "done-item") or len(args) < 2:
         raise FleetError(__doc__.split("\n\n")[0] + "\n(see the file header)")
     if cmd == "lint":
         path = lint(args[1])
@@ -1083,6 +1216,8 @@ def main(argv):
         if missing:
             raise FleetError("nothing changed; pending steps need a model:\n  " + "\n  ".join(missing))
     if cmd == "launch":
+        if window_problems(m["window"]):  # also with --legacy-ok, which skips the lint
+            raise FleetError(window_problems(m["window"])[0])
         launch(m, s, dry="--dry-run" in flags, legacy_ok="--legacy-ok" in flags, rules="--no-rules" not in flags)
         if "--dry-run" not in flags and subprocess.run(["pgrep", "-f", f"fleet watch {args[1]}"], capture_output=True).returncode == 1:
             print(f"reminder: no `fleet watch {args[1]}` is running; start it in the background so idle and stalled sessions are caught")
@@ -1104,6 +1239,10 @@ def main(argv):
         merged(m, s, args[2], parse_refs(m, args[3:]))
     elif cmd == "status":
         status(m, s)
+    elif cmd == "close":
+        if flags:
+            raise FleetError("usage: fleet close <manifest> [<step>...]")
+        close(m, s, args[2:])
     elif cmd == "mark":
         if len(args) != 4 or args[3] not in STATES or args[2] not in m["steps"]:
             raise FleetError(f"usage: fleet mark <manifest> <step> <{'|'.join(STATES)}>")
