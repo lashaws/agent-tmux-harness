@@ -4,12 +4,14 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -153,12 +155,13 @@ class TestOtherPanes(Fixture):
         self.assertEqual(ac.count_line(rows), "⚙ 1")  # other panes never count as waiting or working
 
     def test_list_panes_parses_the_new_fields(self):
-        line = "%7\t@1\thome\t2\t1\t1\t1\t0\t\tnext: go\t3\t4242\tcodex\t/tmp/a\t1700\ttitle\twith tab"
+        line = "%7\t@1\thome\t2\t1\t1\t1\t0\t\tnext: go\t3\t4242\tcodex\t/tmp/a\t1700\t9:100\t1\ttitle\twith tab"
         self.patch = __import__("unittest.mock").mock.patch.object(ac, "tmux", lambda *a: line + "\n")
         with self.patch:
             p = ac.list_panes()["%7"]
         self.assertEqual((p["pid"], p["command"], p["path"], p["activity"], p["title"], p["next"]),
                          (4242, "codex", "/tmp/a", 1700, "title\twith tab", "go"))
+        self.assertEqual((p["server"], p["fleet"]), ("9:100", True))
 
 
 class TestSessions(Fixture):
@@ -1545,6 +1548,509 @@ class TestRound4(FakeServer):
         mutating = [i for i, c in enumerate(self.fake.calls) if c[0] in ("new-session", "set-option")]
         self.assertTrue(mutating)
         self.assertTrue(all(self.inside(spans, i) for i in mutating), (spans, mutating))
+
+
+class TestRestore(Fixture):
+    S1, S2 = "111:1000", "222:2000"
+
+    def info(self, sid, **kw):
+        cwd = self.tmp / sid
+        cwd.mkdir(exist_ok=True)
+        self.transcript(self.main_cfg, sid)
+        return {"id": sid, "kind": "claude", "name": f"name-{sid}", "cwd": str(cwd), "config": str(self.main_cfg), "step": False,
+                "transcript": str(self.main_cfg / "projects" / "-tmp-proj" / f"{sid}.jsonl"), "pid": 0, **kw}
+
+    def refresh(self, infos, now, server=S1, alive=(), started=None):
+        present = {i["id"]: i for i in infos}
+        return ac.update_record(self.sdir, present, set(present) | set(alive), dict(started or {}), server, now)
+
+    def setUp(self):
+        super().setUp()
+        self.now = int(time.time())
+
+    def lost(self, entries):
+        return sorted(k for k, e in entries.items() if ac.unrestored(e))
+
+    def run_restore(self, *args, alive=(), panes=None):
+        """cmd_restore with the collect and tmux stubbed; returns (exit code, stdout, stderr, opened [(cmd, cwd)])."""
+        import unittest.mock as mock
+        opened = []
+        sdir = self.sdir
+
+        class C:
+            def __init__(c):
+                c.sdir, c.cfg, c.default_dir, c.codex_unknown = sdir, self.cfg, str(self.main_cfg), []
+
+            def tick(c, persist):
+                c.record = ac.read_record(sdir)[0]
+                return {"errors": []}
+
+            def running(c):
+                return set(alive)
+
+            def list_panes(c):
+                return panes if panes is not None else {f"%{i}": {"server": self.S2} for i in range(len(opened))}
+
+        def open_pane(cmd, cwd, layouts, overflow):
+            opened.append((cmd, cwd))
+            return f"%{len(opened) - 1}"
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(ac, "open_in_home", open_pane), mock.patch.object(ac, "server_up", lambda: True), \
+                mock.patch.object(ac, "server_id", lambda: self.S2), redirect_stdout(out), redirect_stderr(err):
+            rc = ac.cmd_restore(self.cfg, list(args), C())
+        return rc, out.getvalue(), err.getvalue(), opened
+
+    def test_server_gone_with_the_refresher_is_a_loss_at_last_seen(self):
+        self.refresh([self.info("a")], self.now - 5000)
+        self.refresh([self.info("a")], self.now - 3000)  # nothing changed: only the mtime moves
+        entries = self.refresh([], self.now, server=self.S2)  # the next TUI, on a new server
+        self.assertEqual(self.lost(entries), ["a"])
+        self.assertEqual(entries["a"]["lost"], self.now - 3000)
+
+    def test_tmux_down_is_a_server_loss_but_a_survivor_is_left_alone(self):
+        self.refresh([self.info("a"), self.info("b")], self.now - 10)
+        entries = self.refresh([], self.now, server=None, alive={"b"})
+        self.assertEqual(self.lost(entries), ["a"])
+        self.assertIsNone(entries["b"]["vanished"])
+
+    def test_unchanged_refresh_does_not_rewrite(self):
+        self.refresh([self.info("a")], self.now - 100)
+        path = ac.record_path(self.sdir)
+        inode = path.stat().st_ino
+        self.refresh([self.info("a")], self.now)
+        self.assertEqual((path.stat().st_ino, int(path.stat().st_mtime)), (inode, self.now))
+
+    def test_mass_vanish_on_the_same_server(self):
+        all_three = [self.info("a"), self.info("b"), self.info("c")]
+        self.refresh(all_three, self.now - 100)
+        self.assertEqual(self.lost(self.refresh([all_three[2]], self.now)), ["a", "b"])
+
+    def test_two_within_ten_seconds_but_not_further_apart(self):
+        a, b, c = self.info("a"), self.info("b"), self.info("c")
+        self.refresh([a, b, c], self.now - 500)
+        self.assertEqual(self.lost(self.refresh([b, c], self.now - 498)), [])
+        self.refresh([b, c], self.now - 492)
+        self.assertEqual(self.lost(self.refresh([c], self.now - 490)), ["a", "b"])  # the earlier one joins
+        self.refresh([c], self.now - 100)
+        self.assertEqual(self.lost(self.refresh([], self.now - 98)), ["a", "b"])
+
+    def test_a_single_normal_exit_is_not_a_loss(self):
+        self.refresh([self.info("a"), self.info("b")], self.now - 10)
+        entries = self.refresh([self.info("b")], self.now)
+        self.assertEqual(self.lost(entries), [])
+        self.assertIsNotNone(entries["a"]["vanished"])
+        self.assertIsNone(ac.loss_line(entries, self.now))
+
+    def test_slash_exit_and_replaced_sessions_are_never_lost(self):
+        a, b, c = self.info("a"), self.info("b"), self.info("c", pid=77)
+        self.refresh([a, b, c], self.now - 10)
+        stamp = datetime.fromtimestamp(self.now - 5, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        self.transcript(self.main_cfg, "a", [json.dumps({"type": "user", "timestamp": stamp, "message": {"content": x}}) for x in
+                                             ("<command-name>/exit</command-name>", "<local-command-stdout>Bye!</local-command-stdout>")])
+        entries = self.refresh([], self.now, started={77: self.now - 999})
+        self.assertEqual(self.lost(entries), [])  # b vanished alone once a (/exit) and c (/clear) are out
+
+    def test_an_old_slash_exit_does_not_count(self):
+        a = self.info("a")
+        self.transcript(self.main_cfg, "a", [json.dumps({"type": "user", "timestamp": "2020-01-01T00:00:00.000Z",
+                                                         "message": {"content": "<command-name>/exit</command-name>"}})])
+        self.assertFalse(ac.user_exited(a["transcript"], self.now))
+
+    def test_seven_day_cutoff(self):
+        self.refresh([self.info("old")], self.now - 8 * 86400)
+        self.refresh([self.info("new")], self.now - 6 * 86400, server=self.S2)
+        self.assertEqual(sorted(self.refresh([], self.now, server="3:3")), ["new"])
+
+    def test_corrupt_record_is_a_loud_error_and_is_kept(self):
+        self.sdir.mkdir()
+        for bad in ("{not json", '{"sessions": {"a": {}}}', "[]"):
+            ac.record_path(self.sdir).write_text(bad)
+            with self.assertRaisesRegex(RuntimeError, "sessions.json"):
+                self.refresh([self.info("a")], self.now)
+            self.assertEqual(ac.record_path(self.sdir).read_text(), bad)
+        errors = self.center().tick(persist=True)["errors"]
+        self.assertTrue(any("sessions.json" in e for e in errors), errors)
+
+    def test_restore_refuses_a_corrupt_record(self):
+        self.sdir.mkdir()
+        ac.record_path(self.sdir).write_text("nope")
+        c = self.center()
+        with self.assertRaisesRegex(RuntimeError, "sessions.json"):
+            ac.cmd_restore(self.cfg, ["--list"], c)
+
+    def test_tick_records_claude_and_codex_and_counts_unknown_codex(self):
+        me = os.getpid()
+        session_file(self.main_cfg, me, "s1")
+        self.transcript(self.main_cfg, "s1")
+        tid = "0199aaaa-bbbb-cccc-dddd-eeeeffff0000"
+        pane = {"window": "@1", "session": "home", "index": "1", "active": False, "window_active": False, "next": "",
+                "server": self.S1, "pid": me, "fleet": True, "command": "x", "path": "/tmp", "title": "t", "window_index": "1"}
+        c = self.center({"s1": "⚙ working"}, panes={"%5": pane, "%7": {**pane, "pid": 70, "fleet": False},
+                                                     "%8": {**pane, "pid": 80}})
+        c.ps_table = lambda: {me: (1, 0.0, 0, "claude"), 70: (1, 0.0, 0, "zsh -lic x"), 71: (70, 0.0, 0, f"codex resume {tid}"),
+                              80: (1, 0.0, 0, "/opt/bin/codex --full-auto")}
+        c.tick(persist=True)
+        self.assertEqual({k: (e["kind"], e["step"], e["server"]) for k, e in c.record.items()},
+                         {"s1": ("claude", True, self.S1), tid: ("codex", False, self.S1)})
+        self.assertEqual(c.codex_unknown, ['%8 (t)'])
+
+    def test_parse_ps_keeps_the_command_and_skips_junk(self):
+        self.assertEqual(ac.parse_ps("  5  1  0.5  10 1-02:03:04 codex resume x\nstray continuation\n6 1 0 1 03:04 zsh\n"),
+                         {5: (1, 0.5, 10, "codex resume x", 93784), 6: (1, 0.0, 1, "zsh", 184)})
+
+    def two_lost(self, **kw):
+        self.refresh([self.info("a", **kw), self.info("b", config=str(self.alt_cfg))], self.now - 100)
+        self.transcript(self.alt_cfg, "b")
+        entries = ac.read_record(self.sdir)[0]
+        entries["b"]["transcript"] = ""  # found under its own config folder
+        ac.write_record(self.sdir, entries, self.now - 100)
+        self.refresh([], self.now, server=self.S2)
+
+    def test_restore_commands_default_and_other_config_dir(self):
+        self.two_lost()
+        rc, out, err, opened = self.run_restore()
+        self.assertEqual((rc, err), (0, ""), out)
+        self.assertEqual([c for c, _ in opened],
+                         [ac.pane_command({"kind": "claude", "id": "a", "config": str(self.main_cfg)}, str(self.main_cfg)),
+                          f"zsh -lic 'export CLAUDE_CONFIG_DIR={self.alt_cfg}; claude --resume b; exec zsh -l'"])
+        self.assertEqual([d for _, d in opened], [str(self.tmp / "a"), str(self.tmp / "b")])
+
+    def test_codex_command(self):
+        self.assertEqual(ac.pane_command({"kind": "codex", "id": "abc"}, "/d"), "zsh -lic 'codex resume abc; exec zsh -l'")
+
+    def test_list_prints_name_folder_and_command_and_opens_nothing(self):
+        self.two_lost()
+        rc, out, _, opened = self.run_restore("--list")
+        self.assertEqual((rc, opened), (0, []))
+        self.assertIn(f"name-a  {self.tmp / 'a'}  lost ", out)
+        self.assertIn('command claude "${reply[@]}" --resume a', out)
+
+    def test_restore_twice_opens_nothing_more(self):
+        self.two_lost()
+        self.assertEqual(len(self.run_restore()[3]), 2)
+        panes = {"%0": {"server": self.S2}, "%1": {"server": self.S2}}
+        rc, out, _, opened = self.run_restore(panes=panes)
+        self.assertEqual((rc, opened), (0, []))
+        self.assertEqual(out.count("already reopened in pane"), 2, out)
+        self.assertEqual(int(ac.record_path(self.sdir).stat().st_mtime), self.now)  # restore keeps the last-seen stamp
+
+    def test_already_running_is_skipped(self):
+        self.two_lost()
+        rc, out, _, opened = self.run_restore(alive={"a"})
+        self.assertEqual((rc, len(opened)), (0, 1))
+        self.assertIn("name-a (a): already running", out)
+
+    def test_missing_folder_is_skipped_and_the_rest_open(self):
+        self.two_lost()
+        (self.tmp / "a").rmdir()
+        rc, out, _, opened = self.run_restore()
+        self.assertEqual((rc, [d for _, d in opened]), (0, [str(self.tmp / "b")]))
+        self.assertIn("name-a (a): its folder is missing", out)
+
+    def test_missing_transcript_is_skipped(self):
+        self.two_lost()
+        (self.main_cfg / "projects" / "-tmp-proj" / "a.jsonl").unlink()
+        self.assertIn("name-a (a): its transcript is missing", self.run_restore()[1])
+
+    def test_a_failure_names_the_session_and_the_others_still_open(self):
+        import unittest.mock as mock
+        self.two_lost()
+        real = ac.pane_command
+
+        def boom(e, d):
+            if e["id"] == "a":
+                raise RuntimeError("tmux split-window: boom")
+            return real(e, d)
+
+        with mock.patch.object(ac, "pane_command", boom):
+            rc, _, err, opened = self.run_restore()
+        self.assertEqual((rc, len(opened)), (1, 1))
+        self.assertIn("restore failed for name-a (a): RuntimeError: tmux split-window: boom", err)
+
+    def test_fleet_step_is_skipped_unless_named(self):
+        self.two_lost(step=True)
+        rc, out, _, opened = self.run_restore()
+        self.assertEqual((rc, len(opened)), (0, 1))
+        self.assertIn("name-a (a): fleet step", out)
+        self.assertEqual(len(self.run_restore("name-a")[3]), 1)
+
+    def test_unknown_name_fails(self):
+        self.two_lost()
+        rc, _, err, opened = self.run_restore("zzz", "b")
+        self.assertEqual((rc, len(opened)), (1, 1))
+        self.assertIn("zzz: no recorded session matches", err)
+
+    def test_one_restore_reopens_a_two_part_loss_and_since_looks_further(self):
+        old, a, b, c = (self.info(x) for x in ("old", "a", "b", "c"))
+        self.refresh([old, a, b, c], self.now - 90100)
+        self.refresh([a, b, c], self.now - 90000, server=self.S1)
+        self.refresh([], self.now - 89999, server=None, alive={"a", "b", "c"})
+        self.refresh([a, b, c], self.now - 400)
+        self.refresh([c], self.now - 390)  # two panes killed
+        self.refresh([c], self.now - 210)
+        entries = self.refresh([], self.now, server=self.S2)  # three minutes later the server goes
+        entries["old"]["lost"] = entries["old"]["vanished"] = self.now - 90000
+        ac.write_record(self.sdir, entries, self.now)
+        at = datetime.fromtimestamp(self.now - 210).strftime("%H:%M")
+        self.assertEqual(ac.loss_line(entries, self.now), f"3 sessions lost at {at} · R reopen · x dismiss")
+        rc, out, _, opened = self.run_restore()
+        self.assertEqual((rc, len(opened)), (0, 3), out)
+        self.assertIn("1 more lost over 24 hours ago", self.run_restore("--list")[1])
+        self.assertIn("--resume old", self.run_restore("--list", "--since", "3d")[1])
+        ac.dismiss_losses(self.sdir)
+        self.assertIsNone(ac.loss_line(ac.read_record(self.sdir)[0], self.now))
+        self.assertEqual(self.run_restore()[3], [])
+        with self.assertRaisesRegex(RuntimeError, "--since"):
+            self.run_restore("--since", "soon")
+
+    def test_a_reused_pid_after_a_restart_is_still_a_loss(self):
+        self.refresh([self.info("a", pid=77)], self.now - 100)
+        entries = self.refresh([], self.now, server=self.S2, started={77: self.now - 5000})
+        self.assertEqual(self.lost(entries), ["a"])
+
+    def test_a_pid_started_after_the_vanish_is_another_process(self):
+        a, b = self.info("a", pid=77), self.info("b")
+        self.refresh([a, b], self.now - 100)
+        self.assertEqual(self.lost(self.refresh([], self.now, started={77: self.now - 5})), ["a", "b"])
+
+    def test_tui_line_and_dismiss(self):
+        self.refresh([self.info("a"), self.info("b"), self.info("c"), self.info("s", step=True)], self.now - 100)
+        entries = self.refresh([], self.now, server=self.S2)
+        at = datetime.fromtimestamp(self.now - 100).strftime("%H:%M")
+        self.assertEqual(ac.loss_line(entries, self.now), f"3 sessions lost at {at} · R reopen · x dismiss")
+        self.assertIsNone(ac.loss_line(entries, self.now + 86400))
+        ac.dismiss_losses(self.sdir)
+        self.assertIsNone(ac.loss_line(ac.read_record(self.sdir)[0], self.now))
+
+    def test_open_in_home_uses_window_1_then_a_new_window_when_full(self):
+        import unittest.mock as mock
+        calls = []
+
+        def run(counts, overflow):
+            def fake(*a):
+                calls.append(a)
+                return {"list-windows": "".join(f"{i}\t@{i}\t{n}\n" for i, n in counts), "split-window": "%9\n",
+                        "new-window": "%10\t@7\n"}[a[0]]
+            with mock.patch.object(ac, "tmux", fake), mock.patch.object(ac, "relayout_home", lambda *a: None), \
+                    mock.patch.object(ac.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0)):
+                return ac.open_in_home("cmd", "/tmp/a#b", {}, overflow)
+
+        self.assertEqual(run([(1, 8), (2, 1)], []), "%9")
+        self.assertEqual(calls[-1][calls[-1].index("-t") + 1], "@1")
+        self.assertIn("/tmp/a##b", calls[-1])
+        overflow = []
+        self.assertEqual(run([(1, 9)], overflow), "%10")
+        self.assertEqual(overflow, ["@7"])
+        self.assertEqual(run([(1, 9), (2, 1)], ["@2"]), "%9")
+        self.assertEqual(calls[-1][calls[-1].index("-t") + 1], "@2")
+
+class TestCodexThread(Fixture):
+    """Plain `codex`: the thread comes from the pane title, Codex's index and the rollout's folder."""
+    T1, T2 = "0199aaaa-0000-0000-0000-000000000001", "0199aaaa-0000-0000-0000-000000000002"
+
+    def setUp(self):
+        super().setUp()
+        import unittest.mock as mock
+        self.home = self.tmp / "codex"
+        self.cwd = str(self.tmp / "budget")
+        p = mock.patch.dict(os.environ, {"CODEX_HOME": str(self.home)})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def thread(self, tid, name, cwd=None):
+        d = self.home / "sessions" / "2027" / "01" / "01"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f"rollout-2027-01-01T00-00-00-{tid}.jsonl").write_text(
+            json.dumps({"type": "session_meta", "payload": {"id": tid, "cwd": cwd or self.cwd}}) + "\n")
+        with open(self.home / "session_index.jsonl", "a") as f:
+            f.write(json.dumps({"id": tid, "thread_name": name}) + "\n")
+
+    def look(self, title, command="codex", cache=None, pid=70):
+        panes = {"%7": {"pid": pid, "path": self.cwd, "title": title}}
+        return ac.codex_sessions(panes, {pid: (1, 0.0, 0, command, 5)}, {} if cache is None else cache)[:2]
+
+    def test_plain_codex_is_found_by_name_and_folder(self):
+        self.thread(self.T1, "Plan the budget")
+        self.thread(self.T2, "Plan the budget", cwd="/elsewhere")
+        for title in ("Plan the budget | budget", "\u280b Plan the budget | budget"):
+            found, unknown = self.look(title)
+            self.assertEqual((list(found), unknown), ([self.T1], []))
+        self.assertEqual((found[self.T1]["kind"], found[self.T1]["cwd"], found[self.T1]["pid"]), ("codex", self.cwd, 70))
+
+    def test_ambiguous_or_unnamed_codex_is_reported_not_guessed(self):
+        self.thread(self.T1, "Same name")
+        self.thread(self.T2, "Same name")
+        for title in ("Same name | budget", "budget", "Unheard of | budget"):
+            self.assertEqual(self.look(title), ({}, [f"%7 ({title})"]))
+        self.assertEqual(list(self.look("Same name | budget", f"codex resume {self.T2}")[0]), [self.T2])
+
+    def test_a_stale_command_line_id_loses_to_the_title(self):
+        self.thread(self.T1, "First")
+        self.thread(self.T2, "After new")
+        self.assertEqual(list(self.look("After new | budget", f"codex resume {self.T1}")[0]), [self.T2])
+        self.assertEqual(self.look("budget", f"codex resume {self.T1}")[0], {})  # /new, not named yet
+        self.assertEqual(list(self.look("First | budget", f"codex resume {self.T1}")[0]), [self.T1])
+
+    def test_looked_up_only_when_pid_title_or_a_failed_lookups_index_changes(self):
+        import unittest.mock as mock
+        cache, calls = {}, []
+        real = ac.codex_thread
+        with mock.patch.object(ac, "codex_thread", lambda *a: calls.append(a) or real(*a)):
+            self.look("New one | budget", cache=cache)
+            self.look("New one | budget", cache=cache)
+            self.assertEqual(len(calls), 1)
+            self.thread(self.T1, "New one")  # the index caught up
+            self.assertEqual(list(self.look("New one | budget", cache=cache)[0]), [self.T1])
+            self.look("\u2819 New one | budget", cache=cache)
+            self.thread(self.T2, "Other")
+            self.look("New one | budget", cache=cache)
+            self.assertEqual(len(calls), 2)
+            self.look("New one | budget", cache=cache, pid=71)
+            self.look("Other | budget", cache=cache, pid=71)
+            self.assertEqual(len(calls), 4)
+
+    def test_subcommands_are_not_sessions(self):
+        for cmd in ("codex exec do it", "codex app-server --listen unix://", "claude"):
+            self.assertIsNone(ac.codex_resume_id(cmd))
+
+
+class TestRestoreAccount(Fixture):
+    """A restored pane runs through the real tracked claude.zsh, whose `claude` function picks an account when
+    CLAUDE_CONFIG_DIR is unset. The recorded account must win."""
+    CLAUDE_ZSH = HERE.parent / "claude/home/.zsh/claude.zsh"
+
+    def setUp(self):
+        super().setUp()
+        self.home = (self.tmp / "home").resolve()
+        bin_, zdot = self.tmp / "bin", self.tmp / "zdot"
+        for d in (self.home / ".claude/bin", self.home / ".claude/local/account-settings", self.home / "work/proj",
+                  self.home / "play", bin_, zdot):
+            d.mkdir(parents=True)
+        self.log, self.settings = self.tmp / "launch.log", self.home / ".claude/local/account-settings/main.json"
+        self.settings.write_text("{}")
+        (self.home / ".claude/bin/claude-account").write_text(
+            '#!/bin/sh\n[ "$1" = pick ] && { echo "$HOME/.claude-other"; exit 0; }\n'
+            'case "$CLAUDE_CONFIG_DIR" in "$HOME/.claude") echo main ;; *) echo another ;; esac\n')
+        (bin_ / "claude").write_text(f'#!/bin/sh\necho "${{CLAUDE_CONFIG_DIR-unset}}|$*" >> {self.log}\n')
+        for f in (self.home / ".claude/bin/claude-account", bin_ / "claude"):
+            f.chmod(0o755)
+        self.zshrc, self.path_line = zdot / ".zshrc", f"export PATH={bin_}:$PATH\n"
+        self.env = {"HOME": str(self.home), "ZDOTDIR": str(zdot), "PATH": f"{bin_}:/usr/bin:/bin", "TERM": "dumb",
+                    "CLAUDE_CONFIG_DIR": str(self.home / ".claude-inherited")}  # the tmux server may carry one
+
+    def launch(self, config, cwd, wiring=True):
+        self.zshrc.write_text(self.path_line + (f"source {self.CLAUDE_ZSH}\n" if wiring else ""))
+        self.log.unlink(missing_ok=True)
+        e = {"kind": "claude", "id": "abc", "config": str(self.home / config)}
+        argv = shlex.split(ac.pane_command(e, str(self.home / ".claude")))
+        p = subprocess.run(argv, cwd=self.home / cwd, env=self.env, stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, timeout=60)
+        self.assertTrue(self.log.exists(), p.stderr)
+        return self.log.read_text().strip()
+
+    def test_the_default_account_stays_the_default_everywhere(self):
+        want = f"unset|--settings {self.settings} --resume abc"
+        self.assertEqual(self.launch(".claude", "work/proj"), want)
+        self.assertEqual(self.launch(".claude", "play"), want)
+
+    def test_another_account_stays_that_account_under_work(self):
+        self.assertEqual(self.launch(".claude-qt", "work/proj"), f"{self.home}/.claude-qt|--resume abc")
+
+    def test_without_the_wiring_it_is_plain_claude(self):
+        self.assertEqual(self.launch(".claude", "work/proj", wiring=False), "unset|--resume abc")
+
+
+class TestRestoreRaces(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.now = int(time.time())
+        self.server = f"{os.getpid()}:1"  # a tmux server process that is still running
+
+    def entry(self, sid, **kw):
+        self.transcript(self.main_cfg, sid)
+        return {"id": sid, "kind": "claude", "name": sid, "cwd": str(self.tmp), "config": str(self.main_cfg), "step": False,
+                "transcript": "", "pid": 0, "server": "1:1", "first_seen": self.now - 100, "last_seen": self.now - 100,
+                "vanished": self.now - 100, "lost": self.now - 100, "dismissed": False, "reopened": None, **kw}
+
+    def write(self, entries):
+        self.sdir.mkdir(exist_ok=True)
+        (self.sdir / "sessions.json").write_text(json.dumps({"sessions": entries}))
+
+    def test_a_session_back_since_the_restore_began_is_not_opened_again(self):
+        import unittest.mock as mock
+        stale = {"a": self.entry("a"), "b": self.entry("b")}
+        c = self.center()
+        c.ps_table = lambda: {}
+        self.write({"a": self.entry("a", vanished=None), "b": self.entry("b")})  # the TUI saw a come back
+        session_file(self.main_cfg, os.getpid(), "b")  # b was resumed by hand, not yet in the record
+        opened = []
+        with mock.patch.object(ac, "open_in_home", lambda *a: opened.append(a) or "%9"), \
+                mock.patch.object(ac, "server_up", lambda: True), mock.patch.object(ac, "server_id", lambda: "2:2"):
+            done = ac.reopen(c, list(stale.values()), False)
+        self.assertEqual((opened, done[0], done[2]), ([], [], []), done)
+        self.assertEqual([line.split(": ", 1)[1] for line in done[1]], ["already running"] * 2)
+
+    def codex_center(self):
+        tid = "0199aaaa-bbbb-cccc-dddd-eeeeffff0000"
+        panes = {"%7": {"window": "@1", "session": "home", "index": "1", "active": False, "window_active": False,
+                        "next": "", "server": self.server, "pid": 70, "path": str(self.tmp), "title": "t",
+                        "window_index": "1", "command": "codex"}}
+        c = self.center(panes=panes)
+        c.ps_table = lambda: {70: (1, 0.0, 0, f"codex resume {tid}", 500)}
+        c.tick(persist=True)
+        self.assertEqual(list(c.record), [tid])
+        return c, tid
+
+    def test_a_failed_or_empty_listing_with_the_server_up_changes_nothing(self):
+        c, tid = self.codex_center()
+        before = (self.sdir / "sessions.json").read_bytes()
+
+        def fail():
+            raise RuntimeError("tmux list-panes: lost server")
+
+        c.ps_table = lambda: {}
+        for listing in (fail, dict):
+            c.list_panes = listing
+            c.tick(persist=True)
+            self.assertEqual((self.sdir / "sessions.json").read_bytes(), before)
+            self.assertIsNone(c.record[tid]["vanished"])
+
+    def test_a_failed_listing_with_the_server_gone_is_a_loss(self):
+        self.server = f"{dead_pid()}:1"
+        c, tid = self.codex_center()
+        c.list_panes, c.ps_table = dict, lambda: {}
+        c.tick(persist=True)
+        self.assertIsNotNone(c.record[tid]["lost"])
+
+    def test_two_closed_by_hand_half_a_minute_apart_are_not_a_loss(self):
+        def refresh(ids, at):
+            present = {i: {k: v for k, v in self.entry(i).items() if k in ("id", "kind", "name", "cwd", "config", "step",
+                                                                           "transcript", "pid")} for i in ids}
+            return ac.update_record(self.sdir, present, set(ids), {}, self.server, at)
+
+        refresh("abc", self.now - 100)
+        refresh("bc", self.now - 98)
+        refresh("bc", self.now - 70)
+        entries = refresh("c", self.now - 68)
+        self.assertEqual([e["lost"] for e in entries.values()], [None, None, None])
+        refresh("cde", self.now - 40)
+        refresh("de", self.now - 38)
+        refresh("de", self.now - 35)
+        entries = refresh("e", self.now - 33)  # five seconds after c: a mass kill
+        self.assertEqual(sorted(k for k, e in entries.items() if e["lost"]), ["c", "d"])
+
+    def test_wrongly_typed_record_is_reported_and_the_snapshot_still_written(self):
+        good = self.entry("a")
+        for bad in ({"last_seen": "x"}, {"vanished": "x"}, {"lost": []}, {"name": 5}, {"step": "no"}, {"pid": []},
+                    {"reopened": 3}, {"last_seen": 1e999}, {"kind": "other"}):
+            self.write({"a": {**good, **bad}})
+            text = (self.sdir / "sessions.json").read_text()
+            (self.sdir / "snapshot.json").unlink(missing_ok=True)
+            errors = self.center().tick(persist=True)["errors"]
+            self.assertTrue(any("sessions.json" in e for e in errors), (bad, errors))
+            self.assertTrue((self.sdir / "snapshot.json").exists())
+            self.assertEqual((self.sdir / "sessions.json").read_text(), text)
 
 
 if __name__ == "__main__":

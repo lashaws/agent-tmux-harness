@@ -55,6 +55,41 @@ pane to the first slot and applies the layout above. `agent-center relayout <win
   hook it: `set-hook -g client-resized 'run-shell -b "agent-center relayout #{window_id}"'` (likewise
   `client-session-changed`, `window-resized`).
 
+## Restore after a crash
+
+Every refresh of the TUI also keeps `sessions.json` in the state folder: each session in a tmux pane (id, claude or
+codex, name, folder, config folder, fleet step or not, first and last seen, the tmux server's pid and start time, and
+when it vanished). It is rewritten only when something changes (otherwise only its mtime moves: the last-seen time of
+the open ones), and entries gone for more than 7 days are dropped.
+
+A vanished session counts as **lost** if its tmux server is gone (also when noticed by the next TUI or `restore`, dated
+at last seen), or if two or more vanished within 10 seconds. One session ending alone is a normal exit. Never lost: one
+whose transcript ends in your `/exit` or `/quit`, or whose process (same tmux server) now runs another session id
+(`/clear`, `/resume`, `/new`).
+A tmux listing that fails while the server is still up changes nothing.
+If the TUI was not running for a while, sessions that ended one by one in that gap can look like one loss.
+
+    agent-center restore --list           # losses of the last 24 hours: name, folder, when, the command per session
+    agent-center restore                  # reopen them all
+    agent-center restore <name-or-id>...  # only these (a fleet step must be named)
+    agent-center restore --since 3d       # look further back (dismissed ones too)
+
+Panes open in `home:1` (a new window of `home` once it has 9 panes), each in its folder, running
+`claude --resume <id>` on the account it was recorded with (`CLAUDE_CONFIG_DIR` unset for
+`~/.claude`, past the `claude` shell function's account pick) or `codex resume <id>`, with no prompt,
+and a shell after it exits. Skipped, with the reason: running sessions, panes already reopened, missing folder or
+transcript, fleet steps (`fleet watch --resume-dead`). A session that cannot be opened is named and the exit is 1.
+
+The TUI shows `3 sessions lost at 13:10 · R reopen · x dismiss` for the unrestored losses of the last 24 hours
+(the count is of all of them, the time of the latest); `R` reopens them, `x` dismisses them all.
+
+**Codex.** The thread of a pane comes from its title (`<thread name> | <folder>`) matched against
+`session_index.jsonl` and the folder in the thread's rollout file: exactly one match, or the id of `codex resume <id>`
+when it is one of several. Rollout files held open cannot tell: one shared app-server holds them all. The command line
+alone is used only while the title agrees with it (same name, or neither has one). Anything else (a thread not named
+yet, two threads with one name in one folder) is not recorded, and `restore` names those running panes. A custom
+`CODEX_HOME` is read from `restore`'s own environment.
+
 ## Tests
 
     python3 -m unittest test_agent_center.py     # unit tests, no tmux server needed

@@ -9,11 +9,13 @@
   agent-center ensure         make sure session `command` has a live TUI and a stage pane; never switches a client
   agent-center back -c <client>   switch that client to the most recently active session that is not `command`
   agent-center stage          the placeholder pane the TUI swaps live agent panes into (internal)
+  agent-center restore [--list] [--since 2h] [name-or-id ...]
+                              reopen the sessions lost in crashes or mass kills of the last 24 hours, as panes in home:1
   agent-center --version      the Claude Code version(s) seen in session files
 
 Badges, the live-session check and the ask text come from ~/.claude/bin/session-state (imported, not
 re-derived). Config: ~/.claude/local/agent-center.json (machine-only, never in the repo; see config.example.json);
-AGENT_CENTER_CONFIG overrides the path. State: ~/.claude/state/agent-center/{seen,snapshot}.json (AGENT_CENTER_STATE overrides).
+AGENT_CENTER_CONFIG overrides the path. State: ~/.claude/state/agent-center/{seen,snapshot,sessions}.json (AGENT_CENTER_STATE overrides).
 Stdlib only; any failure exits 1 with the reason on stderr.
 """
 import importlib.machinery
@@ -45,6 +47,13 @@ LANES = ("waiting", "ready", "working", "other", "idle")
 LANE_TITLES = {"waiting": "👤 WAITING ON YOU", "ready": "● READY FOR YOU", "working": "⚙ WORKING",
                "other": "▢ OTHER PANES", "idle": "✓ IDLE"}
 COMMAND_SESSION = "command"
+HOME_SESSION = "home"  # where `restore` reopens panes
+HOME_MAX_PANES = 9  # as fleet's MAX_PANES
+KEEP_SECONDS = 7 * 86400  # how long sessions.json remembers a session that is gone
+MASS_SECONDS = 10  # two or more sessions gone this close together are a loss, not exits (a mass kill takes seconds)
+EXIT_SECONDS = 60  # a /exit this long before the session was last seen still explains its end (hooks run after it)
+LOSS_SECONDS = 86400  # how far back `restore`, `R` and the TUI line look
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 BG_KINDS = {"bg", "background"}  # unconfirmed: no --bg session file seen on this machine; any other unseen kind is "desktop"
 
 
@@ -318,19 +327,21 @@ def tmux(*args: str) -> str:
 
 PANE_FMT = ("#{pane_id}\t#{window_id}\t#{session_name}\t#{pane_index}\t#{pane_active}\t#{window_active}\t#{session_attached}"
             "\t#{pane_dead}\t#{@agent_center_stage}\t#{@pane_next}\t#{window_index}\t#{pane_pid}\t#{pane_current_command}"
-            "\t#{pane_current_path}\t#{window_activity}\t#{pane_title}")  # title last: it is free text
+            "\t#{pane_current_path}\t#{window_activity}\t#{pid}:#{start_time}\t#{m:*/.fleet-prompts/*,#{pane_start_command}}"
+            "\t#{pane_title}")  # title last: it is free text
 
 
 def list_panes() -> dict[str, dict]:
     """Every pane of every session in ONE tmux call."""
     panes = {}
     for line in tmux("list-panes", "-a", "-F", PANE_FMT).splitlines():
-        f = (line.split("\t", 15) + [""] * 16)[:16]
+        f = (line.split("\t", 17) + [""] * 18)[:18]
         nxt = f[9][len("next: "):] if f[9].startswith("next: ") else f[9]
         panes[f[0]] = {"window": f[1], "session": f[2], "index": f[3], "active": f[4] == "1",
                        "window_active": f[5] == "1", "attached": int(f[6] or 0) > 0, "dead": f[7] == "1",
                        "stage": f[8] == "1", "next": nxt, "window_index": f[10], "pid": int(f[11] or 0),
-                       "command": f[12], "path": f[13], "activity": int(f[14] or 0), "title": f[15]}
+                       "command": f[12], "path": f[13], "activity": int(f[14] or 0), "server": f[15],
+                       "fleet": f[16] == "1", "title": f[17]}
     return panes
 
 
@@ -370,37 +381,49 @@ def guard_run(pane: str) -> None:
 
 # ---------------------------------------------------------------- power per agent
 
-def parse_ps(text: str) -> dict[int, tuple[int, float, int]]:
-    """`ps -axo pid=,ppid=,pcpu=,rss=` -> {pid: (ppid, cpu%, rss KB)}."""
+def parse_ps(text: str) -> dict[int, tuple]:
+    """`ps -axo pid=,ppid=,pcpu=,rss=,etime=,command=` -> {pid: (ppid, cpu%, rss KB[, command[, age in seconds]])}."""
     table = {}
     for line in text.splitlines():
-        f = line.split()
-        if len(f) == 4:
-            table[int(f[0])] = (int(f[1]), float(f[2]), int(f[3]))
+        m = re.match(r"\s*(\d+)\s+(\d+)\s+([\d.]+)\s+(\d+)(?:\s+((?:(?:\d+-)?\d+:)?\d+:\d\d))?(?:\s+(.*))?$", line)
+        if not m:
+            continue
+        row = (int(m[2]), float(m[3]), int(m[4]))
+        if m[6]:
+            row += (m[6],)
+            if m[5]:  # [[days-]hours:]minutes:seconds
+                days, _, clock = m[5].rpartition("-")
+                parts = [int(x) for x in clock.split(":")]
+                row += (int(days or 0) * 86400 + sum(n * 60 ** i for i, n in enumerate(reversed(parts))),)
+        table[int(m[1])] = row
     return table
 
 
-def ps_table() -> dict[int, tuple[int, float, int]]:
-    p = subprocess.run(["ps", "-axo", "pid=,ppid=,pcpu=,rss="], capture_output=True, text=True)
+def ps_table() -> dict[int, tuple]:
+    p = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,pcpu=,rss=,etime=,command="], capture_output=True, text=True, errors="replace")
     if p.returncode != 0:
         raise RuntimeError(f"ps failed: {p.stderr.strip() or 'exit ' + str(p.returncode)}")
     return parse_ps(p.stdout)
 
 
-def tree_sum(table: dict, root: int) -> tuple[float, int]:
-    """(cpu %, rss KB) summed over `root` and all its descendants."""
+def tree_pids(table: dict, root: int) -> set[int]:
+    """`root` and all its descendants in the ps table."""
     kids: dict[int, list[int]] = {}
-    for pid, (ppid, _, _) in table.items():
-        kids.setdefault(ppid, []).append(pid)
-    cpu, rss, seen, todo = 0.0, 0, set(), [root]
+    for pid, v in table.items():
+        kids.setdefault(v[0], []).append(pid)
+    seen, todo = set(), [root]
     while todo:
         pid = todo.pop()
-        if pid in seen or pid not in table:
-            continue
-        seen.add(pid)
-        cpu, rss = cpu + table[pid][1], rss + table[pid][2]
-        todo += kids.get(pid, [])
-    return cpu, rss
+        if pid not in seen and pid in table:
+            seen.add(pid)
+            todo += kids.get(pid, [])
+    return seen
+
+
+def tree_sum(table: dict, root: int) -> tuple[float, int]:
+    """(cpu %, rss KB) summed over `root` and all its descendants."""
+    pids = tree_pids(table, root)
+    return sum((table[p][1] for p in pids), 0.0), sum(table[p][2] for p in pids)
 
 
 def ancestors(table: dict, pid: int) -> set[int]:
@@ -717,6 +740,265 @@ def ensure_command_session() -> str:
     return pane
 
 
+# ---------------------------------------------------------------- record of open sessions
+
+def record_path(sdir: Path) -> Path:
+    return sdir / "sessions.json"
+
+
+def is_time(v) -> bool:
+    return type(v) in (int, float) and 0 <= v < 1e11  # also refuses NaN and infinity
+
+
+def check_entry(key: str, e) -> None:
+    """Every field of a record entry has the type the code relies on; ValueError names the first that has not."""
+    required = {"id": lambda v: v == key, "kind": lambda v: v in ("claude", "codex"), "step": lambda v: type(v) is bool,
+                **{k: lambda v: type(v) is str for k in ("name", "cwd", "config", "server")},
+                "first_seen": is_time, "last_seen": is_time,
+                **{k: lambda v: v is None or is_time(v) for k in ("vanished", "lost")}}
+    optional = {"transcript": lambda v: type(v) is str, "pid": lambda v: type(v) is int,
+                **{k: lambda v: type(v) is bool for k in ("exited", "dismissed")},
+                "reopened": lambda v: v is None or (type(v) is dict and {type(v.get("pane")), type(v.get("server"))} == {str})}
+    if type(e) is not dict:
+        raise ValueError(f"entry {key!r} is not an object")
+    for field, ok in {**required, **optional}.items():
+        if field not in e:
+            if field in required:
+                raise ValueError(f"entry {key!r} has no {field!r}")
+        elif not ok(e[field]):
+            raise ValueError(f"entry {key!r} has a bad {field!r}: {e[field]!r}")
+
+
+def read_record(sdir: Path) -> tuple[dict, float | None]:
+    """({id: entry}, when a refresh last confirmed them: the file's mtime); ({}, None) before the first write."""
+    path = record_path(sdir)
+    try:
+        text, stamp = path.read_text(), path.stat().st_mtime
+        entries = json.loads(text)["sessions"]
+        for key, e in entries.items():
+            check_entry(key, e)
+    except FileNotFoundError:
+        return {}, None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as e:
+        raise RuntimeError(f"cannot read the session record {path}: {type(e).__name__}: {e} "
+                           "(it is left as it is; move it aside to start a new one)")
+    return entries, stamp
+
+
+def write_record(sdir: Path, entries: dict, stamp: float) -> None:
+    """Atomic; the mtime is `stamp`, so a write that is not a refresh (restore, dismiss) keeps the old one."""
+    path = record_path(sdir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"sessions": entries}))
+    os.utime(tmp, (stamp, stamp))
+    os.replace(tmp, path)
+
+
+def user_exited(transcript: str, since: float) -> bool:
+    """True when the last thing the user did in this transcript, no earlier than `since`, was /exit or /quit."""
+    if not transcript:
+        return False
+    try:
+        with open(transcript, "rb") as f:
+            f.seek(max(0, f.seek(0, os.SEEK_END) - 64 * 1024))
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        return False  # no transcript, so no sign
+    for raw in reversed(lines):
+        try:
+            e = json.loads(raw)
+            if e.get("type") not in ("user", "assistant") or e.get("isMeta"):
+                continue
+            content = (e.get("message") or {}).get("content")
+            if isinstance(content, str) and content.startswith("<local-command-stdout>"):
+                continue
+            if not (isinstance(content, str) and content.startswith(("<command-name>/exit<", "<command-name>/quit<"))):
+                return False
+            return datetime.fromisoformat(e["timestamp"].replace("Z", "+00:00")).timestamp() >= since
+        except (ValueError, KeyError, AttributeError):
+            continue  # a partial or foreign line says nothing either way
+    return False
+
+
+def codex_resume_id(command: str) -> str | None:
+    """The thread id on a `codex resume <id>` command line; "" for an interactive Codex with no id on it; None when
+    this is not an interactive Codex."""
+    argv = command.split()
+    if argv and os.path.basename(argv[0]) == "node":
+        argv = argv[1:]
+    if not argv or os.path.basename(argv[0]) not in ("codex", "codex.js") or argv[1:2] in (["app-server"], ["exec"], ["mcp-server"]):
+        return None
+    if "resume" in argv:
+        for a in argv[argv.index("resume") + 1:]:
+            if UUID_RE.fullmatch(a):
+                return a
+    return ""
+
+
+def codex_home() -> Path:
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+
+
+def codex_rollouts(thread: str) -> list[Path]:
+    return list((codex_home() / "sessions").glob(f"**/rollout-*-{thread}.jsonl"))
+
+
+def codex_thread_names() -> dict[str, str]:
+    """{thread id: its latest name} from session_index.jsonl; {} when Codex has not written one."""
+    names = {}
+    try:
+        lines = (codex_home() / "session_index.jsonl").read_text().splitlines()
+    except FileNotFoundError:
+        return {}
+    for line in lines:
+        try:
+            e = json.loads(line)
+            names[e["id"]] = e["thread_name"]
+        except (ValueError, KeyError, TypeError):
+            continue  # a line being appended
+    return names
+
+
+def codex_title_name(title: str, cwd: str) -> str | None:
+    """The thread name in a Codex pane title `<name> | <folder>` (a working spinner may lead); None without one."""
+    name, sep, folder = re.sub(r"^[\u2800-\u28ff]\s*", "", title).rpartition(" | ")
+    return name if sep and name and folder == os.path.basename(cwd.rstrip("/")) else None
+
+
+def codex_thread(title_name: str | None, cwd: str, cli_id: str) -> str | None:
+    """The one thread a Codex pane certainly shows, else None. The pane title is live, so it wins over the command
+    line, whose id goes stale after /new; Codex's own rollout files are no help, its shared app-server holds them."""
+    names = codex_thread_names()
+    hits = []
+    for tid, name in names.items():
+        if name != title_name:
+            continue
+        for f in codex_rollouts(tid):
+            with open(f, errors="replace") as fh:
+                first = fh.readline()
+            try:
+                if os.path.realpath(json.loads(first)["payload"]["cwd"]) == os.path.realpath(cwd):
+                    hits.append(tid)
+                    break
+            except (ValueError, KeyError, TypeError):
+                continue  # not a session header: this file cannot vouch for the folder
+    if len(hits) == 1:
+        return hits[0]
+    if cli_id in hits:
+        return cli_id
+    # the command line alone is believed only while the title agrees with it: the same name, or neither has one
+    return cli_id if cli_id and not hits and names.get(cli_id) == title_name else None
+
+
+def codex_sessions(panes: dict, table: dict, cache: dict) -> tuple[dict, list[str], set[int]]:
+    """({thread id: record fields}, panes whose thread is not certain, Codex process ids). A pane is looked up only
+    when its Codex process or the name in its title changes; a failed lookup also when Codex's index changes."""
+    found, unknown, pids = {}, [], set()
+    index = codex_home() / "session_index.jsonl"
+    stamp = index.stat().st_mtime_ns if index.exists() else 0
+    for pane_id, pane in panes.items():
+        if pane.get("stage") or pane.get("dead"):
+            continue
+        procs = {p: codex_resume_id(table[p][3]) for p in tree_pids(table, pane.get("pid", 0)) if len(table[p]) > 3}
+        procs = {p: i for p, i in procs.items() if i is not None}
+        if not procs:
+            continue
+        pids |= set(procs)
+        pid = min(procs)
+        cwd, title = pane.get("path", ""), pane.get("title", "")
+        key = (pid, codex_title_name(title, cwd), cwd)
+        hit = cache.get(pane_id)
+        if not hit or hit[0] != key or (hit[1] is None and hit[2] != stamp):
+            hit = cache[pane_id] = (key, codex_thread(key[1], cwd, max(procs.values())), stamp)
+        tid = hit[1]
+        if tid is None:
+            unknown.append(f"{pane_id} ({title})")
+            continue
+        found[tid] = {"id": tid, "kind": "codex", "name": other_pane_name(pane), "cwd": cwd, "config": "",
+                      "step": pane.get("fleet", False), "transcript": "", "pid": pid}
+    return found, unknown, pids
+
+
+def server_running(server: str) -> bool:
+    """Is the process of this "pid:start_time" tmux server still there?"""
+    pid = server.partition(":")[0]
+    if not pid.isdigit():
+        return False
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass  # it exists
+    return True
+
+
+def update_record(sdir: Path, present: dict, alive: set, started: dict, server: str | None, now: float) -> dict:
+    """One refresh of sessions.json. `present`: sessions in a tmux pane now; `alive`: ids running anywhere;
+    `started`: {pid: start time} of the
+    session processes running now. `server`: this tmux server's "pid:start_time", None when it is down. Written only when something changed;
+    otherwise only the mtime moves, and it is the last-seen time of every session still open."""
+    with state_lock(sdir):
+        entries, stamp = read_record(sdir)
+        before = json.dumps(entries, sort_keys=True)
+        for sid, info in present.items():
+            old = entries.get(sid) or {"first_seen": int(now), "last_seen": int(now), "lost": None, "dismissed": False}
+            entries[sid] = {**old, **info, "step": bool(old.get("step") or info["step"]), "server": server,
+                            "vanished": None, "reopened": None}
+        for sid, e in entries.items():
+            if sid in present or sid in alive or e["vanished"] is not None:
+                continue
+            e["last_seen"] = max(e["last_seen"], int(stamp or now))
+            e["vanished"] = e["last_seen"]
+            # the same process now on another session id is /clear, /resume or /new, not a loss; after a restart a
+            # reused pid is another process
+            replaced = e["server"] == server and started.get(e.get("pid"), now + 1) <= e["vanished"] + 1
+            e["exited"] = replaced or user_exited(e.get("transcript", ""), e["last_seen"] - EXIT_SECONDS)
+            e["lost"] = e["vanished"] if not e["exited"] and e["server"] != server else None
+            e["dismissed"] = False
+        gone = [e for e in entries.values() if e["vanished"] is not None and not e.get("exited")]
+        for e in gone:
+            if e["lost"] is None and any(o is not e and abs(o["vanished"] - e["vanished"]) <= MASS_SECONDS for o in gone):
+                e["lost"] = e["vanished"]
+        entries = {k: e for k, e in entries.items() if e["vanished"] is None or e["vanished"] >= now - KEEP_SECONDS}
+        if json.dumps(entries, sort_keys=True) != before:
+            for sid in present:
+                entries[sid]["last_seen"] = int(now)
+            write_record(sdir, entries, now)
+        elif stamp is not None:
+            os.utime(record_path(sdir), (now, now))
+        return entries
+
+
+def unrestored(e: dict) -> bool:
+    return e["lost"] is not None and e["vanished"] is not None and not e.get("dismissed")
+
+
+def recent_losses(entries: dict, now: float) -> list[dict]:
+    """Every unrestored, undismissed loss of the last 24 hours, latest first."""
+    return sorted((e for e in entries.values() if unrestored(e) and e["lost"] >= now - LOSS_SECONDS),
+                  key=lambda e: (-e["lost"], e["name"], e["id"]))
+
+
+def loss_line(entries: dict, now: float) -> str | None:
+    """The TUI's one line about the unrestored losses of the last 24 hours (fleet steps are not counted)."""
+    lost = [e for e in recent_losses(entries, now) if not e["step"]]
+    if not lost:
+        return None
+    at = datetime.fromtimestamp(lost[0]["lost"]).strftime("%H:%M")
+    return f"{len(lost)} session{'s' if len(lost) > 1 else ''} lost at {at} · R reopen · x dismiss"
+
+
+def dismiss_losses(sdir: Path) -> None:
+    with state_lock(sdir):
+        entries, stamp = read_record(sdir)
+        for e in recent_losses(entries, time.time()):
+            entries[e["id"]]["dismissed"] = True
+        if stamp is not None:
+            write_record(sdir, entries, stamp)
+
+
 # ---------------------------------------------------------------- collect
 
 class Center:
@@ -729,6 +1011,9 @@ class Center:
         self.fleet_cache: tuple[float, list] = (0.0, [])
         self.focus_events: bool | None = None
         self.panes: dict = {}
+        self.record: dict | None = None  # sessions.json after the last persisting tick; None if it could not be updated
+        self.codex_unknown: list[str] = []
+        self.codex_cache: dict = {}  # pane id -> (codex pid and title name, thread id or None, index mtime)
         self.loan = Loan(self.sdir, cfg)
         self.sub_seen: dict[str, tuple] = {}  # session -> (subagents dir mtime, transcript mtime, newest subagent file mtime)
         self.labels = {a["config"]: a["label"] for a in cfg["accounts"]}
@@ -851,15 +1136,17 @@ class Center:
             panes, focused, tmux_down = {}, set(), True
             errors.append(f"tmux is down or unreachable: {e}")
         self.panes = panes
+        ps_ok = True
         try:
             table = self.ps_table()
         except RuntimeError as e:
-            table = {}
+            table, ps_ok = {}, False
             errors.append(str(e))
         seen = self.load_seen()
         dirty = False
         by_id: dict[str, dict] = {}
-        for live in self.ss.live_sessions(self.real_cfgs):
+        lives = self.ss.live_sessions(self.real_cfgs)
+        for live in lives:
             hit = entries.get((Path(live["cfg"]), live["pid"]))
             if hit is None:
                 continue  # the file vanished between the two reads, or it was reported above
@@ -906,8 +1193,35 @@ class Center:
                   "load1_per_cpu": round(os.getloadavg()[0] / ncpu, 2), "ncpu": ncpu}
         result = {"written_at": int(time.time()), "rows": rows, "fleets": self.fleets(), "errors": errors, "totals": totals}
         if persist:
+            self.record = None
+            if ps_ok:  # without ps a running Codex would look gone
+                try:
+                    self.record = self.record_open(by_id, lives, panes, table)
+                except Exception as e:  # noqa: BLE001 - shown in the header; the record must never stop the snapshot
+                    errors.append(f"session record not updated: {type(e).__name__}: {e}")
             write_json_atomic(self.sdir / "snapshot.json", result)
         return result
+
+    def record_open(self, rows: dict, lives: list, panes: dict, table: dict) -> dict:
+        server = next((p.get("server", "") for p in panes.values()), None)
+        if server is None:  # the listing failed or came back empty: unless the server is gone, nothing is known
+            known = read_record(self.sdir)[0]
+            if any(server_running(e["server"]) for e in known.values() if e["vanished"] is None):
+                return known
+        codex, self.codex_unknown, codex_pids = codex_sessions(panes, table, self.codex_cache)
+        present = {sid: {"id": sid, "kind": "claude", "name": r["name"], "cwd": r["cwd"], "config": r["config"],
+                         "step": panes[r["pane"]].get("fleet", False), "transcript": r["transcript"], "pid": r["pid"]}
+                   for sid, r in rows.items() if r["kind"] == "tmux"}
+        present.update(codex)
+        alive = {live["session"] for live in lives} | set(codex)
+        now = time.time()
+        started = {p: now - table[p][4] for p in {live["pid"] for live in lives} | codex_pids if len(table.get(p, ())) > 4}
+        return update_record(self.sdir, present, alive, started, server, now)
+
+    def running(self) -> set[str]:
+        """Ids of the sessions running this moment."""
+        codex = codex_sessions(self.list_panes() if server_up() else {}, self.ps_table(), self.codex_cache)[0]
+        return {live["session"] for live in self.ss.live_sessions(self.real_cfgs)} | set(codex)
 
     def other_rows(self, panes: dict, table: dict, claude: dict, errors: list[str]) -> list[dict]:
         """One row per live tmux pane that is not a Claude session (Codex, shells, scripts), lane "other". A pane is
@@ -990,6 +1304,171 @@ def find_row(rows: list[dict], ident: str) -> dict:
     if len(hits) != 1:
         raise RuntimeError(f"{'no session' if not hits else 'several sessions'} matches {ident!r}")
     return hits[0]
+
+
+# ---------------------------------------------------------------- restore
+
+def pane_command(e: dict, default_dir: str) -> str:
+    """The command a restored pane runs. No prompt: the session waits for the user. A shell stays when it exits."""
+    if e["kind"] == "codex":
+        run = f"codex resume {shlex.quote(e['id'])}"
+    elif e["config"] == default_dir:
+        # the `claude` shell function picks an account when CLAUDE_CONFIG_DIR is unset: go past it, keeping the
+        # default account's own --settings as the function would (claude/home/.zsh/claude.zsh)
+        run = ('unset CLAUDE_CONFIG_DIR; reply=(); (( ! $+functions[_claude_account_settings] )) || '
+               '_claude_account_settings "" --resume && command claude "${reply[@]}" --resume ' + shlex.quote(e["id"]))
+    else:
+        run = f"export CLAUDE_CONFIG_DIR={shlex.quote(e['config'])}; claude --resume {shlex.quote(e['id'])}"
+    return f"zsh -lic {shlex.quote(run + '; exec zsh -l')}"
+
+
+def has_transcript(e: dict) -> bool:
+    if e.get("transcript") and Path(e["transcript"]).is_file():
+        return True
+    if e["kind"] == "codex":
+        return bool(codex_rollouts(e["id"]))
+    return any((Path(e["config"]) / "projects").glob(f"*/{e['id']}.jsonl"))
+
+
+def server_up() -> bool:
+    """Is there a tmux server to list? After a crash there may be none until the first pane is opened."""
+    return subprocess.run(tmux_argv("list-sessions"), capture_output=True).returncode == 0
+
+
+def skip_reason(e: dict, center: "Center", panes: dict, named: bool) -> str | None:
+    if e["vanished"] is None or e["id"] in center.running():
+        return "already running"
+    at = e.get("reopened")
+    if at and at["pane"] in panes and panes[at["pane"]].get("server") == at["server"]:
+        return f"already reopened in pane {at['pane']} (close that pane to try again)"
+    if e["step"] and not named:
+        return "fleet step: `fleet watch <manifest> --resume-dead` resumes it, or name it here"
+    if not os.path.isdir(e["cwd"]):
+        return f"its folder is missing: {e['cwd']}"
+    if not has_transcript(e):
+        return "its transcript is missing"
+    return None
+
+
+def open_in_home(cmd: str, cwd: str, layouts: dict, overflow: list[str]) -> str:
+    """A new pane running `cmd` in `cwd`: in home:1, or when that is full in a window of `home` made by this run
+    (`overflow`). Returns the pane id."""
+    cwd = cwd.replace("#", "##")  # tmux expands formats in -c
+    fmt = ["-P", "-F", "#{pane_id}"]
+    if subprocess.run(tmux_argv("has-session", "-t", f"={HOME_SESSION}"), capture_output=True).returncode != 0:
+        return tmux("new-session", "-d", *fmt, "-s", HOME_SESSION, "-c", cwd, cmd).strip()
+    windows = [ln.split("\t") for ln in
+               tmux("list-windows", "-t", f"={HOME_SESSION}", "-F", "#{window_index}\t#{window_id}\t#{window_panes}").splitlines()]
+    first = next((w for w in windows if w[0] == "1"), windows[0])
+    for win in [first[1], *overflow[-1:]]:
+        count = next((int(w[2]) for w in windows if w[1] == win), HOME_MAX_PANES)
+        if count >= HOME_MAX_PANES:
+            continue
+        try:
+            pane = tmux("split-window", "-d", *fmt, "-t", win, "-c", cwd, cmd).strip()
+        except RuntimeError as e:
+            if "no space for" not in str(e):  # a window too small for another pane is full too
+                raise
+            continue
+        relayout_home(win, layouts)
+        return pane
+    pane, win = tmux("new-window", "-d", "-P", "-F", "#{pane_id}\t#{window_id}", "-t", f"={HOME_SESSION}:",
+                     "-n", "restored", "-c", cwd, cmd).strip().split("\t")
+    overflow.append(win)
+    return pane
+
+
+def reopen(center: "Center", targets: list[dict], named: bool) -> tuple[list[str], list[str], list[str]]:
+    """Open a pane for each session that needs one; (opened, skipped, failed), one line per session."""
+    opened, skipped, failed, overflow = [], [], [], []
+    with state_lock(center.sdir):  # two restores at once must not both open a session
+        for target in targets:
+            label = f"{target['name']} ({target['id'][:8]})"
+            try:
+                entries, stamp = read_record(center.sdir)
+                e = entries[target["id"]]
+                why = skip_reason(e, center, center.list_panes() if server_up() else {}, named)
+                if why:
+                    skipped.append(f"{label}: {why}")
+                    continue
+                pane = open_in_home(pane_command(e, center.default_dir), e["cwd"], center.cfg["layouts"], overflow)
+                e["reopened"] = {"pane": pane, "server": server_id()}
+                write_record(center.sdir, entries, stamp)
+                opened.append(f"{label}: pane {pane}")
+            except (RuntimeError, OSError, KeyError) as ex:
+                failed.append(f"{label}: {type(ex).__name__}: {ex}")
+    return opened, skipped, failed
+
+
+def find_entries(entries: dict, idents: list[str]) -> tuple[list[dict], list[str]]:
+    """Each ident as an id, a name, or an id prefix among every recorded session; (hits, errors)."""
+    hits, errors = {}, []
+    for ident in idents:
+        found = ([e for e in entries.values() if e["id"] == ident] or [e for e in entries.values() if e["name"] == ident]
+                 or [e for e in entries.values() if e["id"].startswith(ident)])
+        if len(found) == 1:
+            hits[found[0]["id"]] = found[0]
+        else:
+            errors.append(f"{ident}: {'no recorded session matches' if not found else 'several sessions match: ' + ', '.join(e['id'] for e in found)}")
+    return list(hits.values()), errors
+
+
+def parse_since(v: str) -> int:
+    m = re.fullmatch(r"([1-9]\d*)([smhd])", v)
+    if not m:
+        raise RuntimeError(f"--since takes a duration like 30m, 2h or 3d, not {v!r}")
+    return int(m[1]) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[m[2]]
+
+
+def cmd_restore(cfg: dict, args: list[str], center: "Center | None" = None) -> int:
+    listing, since, idents, rest = False, None, [], list(args)
+    while rest:
+        a = rest.pop(0)
+        if a == "--list":
+            listing = True
+        elif a == "--since":
+            since = parse_since(rest.pop(0) if rest else "")
+        elif a.startswith("-"):
+            raise RuntimeError(f"restore: unknown option {a}")
+        else:
+            idents.append(a)
+    center = center or Center(cfg)
+    snap = center.tick(persist=True)  # the TUI may have died with the server: bring the record up to date first
+    if center.record is None:
+        raise RuntimeError("cannot update the session record: " + "; ".join(snap["errors"]))
+    failed = []
+    if idents:
+        targets, failed = find_entries(center.record, idents)
+    elif since:
+        targets = sorted((e for e in center.record.values() if e["lost"] is not None and e["lost"] >= time.time() - since),
+                         key=lambda e: (-e["lost"], e["name"]))
+    else:
+        targets = recent_losses(center.record, time.time())
+    note = ("Codex is recorded only when its thread is certain (pane title or `codex resume <id>`)"
+            + (f"; not recorded now: {', '.join(center.codex_unknown)}" if center.codex_unknown else "") + ".")
+    if listing:
+        if not targets:
+            print("no lost sessions")
+        for e in targets:
+            when = datetime.fromtimestamp(e["vanished"] or e["lost"] or e["last_seen"]).strftime("%a %H:%M")
+            why = skip_reason(e, center, center.list_panes() if server_up() else {}, bool(idents))
+            print(f"{e['name']}  {e['cwd']}  lost {when}" + (f"  [skipped: {why}]" if why else ""))
+            print(f"    {pane_command(e, center.default_dir)}")
+        older = [e for e in center.record.values() if unrestored(e) and e["id"] not in {t["id"] for t in targets}]
+        if older and not idents:
+            print(f"{len(older)} more lost over 24 hours ago: restore --list --since 7d")
+    else:
+        opened, skipped, more = reopen(center, targets, bool(idents))
+        failed += more
+        for label, lines in (("reopened", opened), ("skipped", skipped)):
+            for line in lines:
+                print(f"{label} {line}")
+        if not targets and not failed:
+            print("no lost sessions")
+    print(note)
+    for line in failed:
+        print(f"agent-center: restore failed for {line}", file=sys.stderr)
+    return 1 if failed else 0
 
 
 # ---------------------------------------------------------------- subcommands
@@ -1186,6 +1665,7 @@ class View:
         self.sel_idx = 0
         self.msg, self.msg_at = "", 0.0
         self.top = 0
+        self.loss: str | None = None  # the unrestored-loss line
 
     @property
     def selectable(self) -> list[dict]:
@@ -1389,8 +1869,10 @@ def tui(stdscr, cfg: dict) -> None:
         power = f" · cpu {t['cpu']:.0f}% · {fmt_mem(t['rss_mb'])} · load {t['load1_per_cpu']:.2f}/cpu" if t else ""
         put(0, 16, f"  {len(rows)} sessions · {accts} accounts" + (f" · {others} other panes" if others else "") + f"{power} · {datetime.now(MT).strftime('%H:%M %Z')}", pairs["dim"])
         errs = [*errors, *view.snap.get("errors", [])]
-        if errs:
-            put(1, 0, " ⚠ " + errs[0] + (f" (+{len(errs) - 1} more)" if len(errs) > 1 else ""), pairs["red"] | curses.A_BOLD)
+        warn = "⚠ " + errs[0] + (f" (+{len(errs) - 1} more)" if len(errs) > 1 else "") if errs else None
+        if view.loss or warn:
+            put(1, 0, " " + " · ".join(filter(None, (view.loss, warn))),
+                pairs["red" if warn else "yellow"] | curses.A_BOLD)
         body_top, body_h = layout(h)
         lines = view.lines(w, now)
         sel_line = next((i for i, l in enumerate(lines) if l[2] == view.sel_id and view.sel_id), 0)
@@ -1417,6 +1899,7 @@ def tui(stdscr, cfg: dict) -> None:
         try:
             view.set_snapshot(center.tick(persist=True))
             center.loan.reap(center.panes)
+            view.loss = loss_line(center.record or {}, time.time())
             errors = []
             loan_dirty = True
         except Exception as e:  # noqa: BLE001 - shown in the header on every redraw; the loop must keep running
@@ -1468,6 +1951,19 @@ def tui(stdscr, cfg: dict) -> None:
                 view.msg, view.msg_at = f"relayout: {e}", time.time()
         elif ch == ord("r"):
             refresh_all(reset_focus=True)
+        elif ch in (ord("R"), ord("x")) and view.loss:
+            try:
+                if ch == ord("x"):
+                    dismiss_losses(center.sdir)
+                    view.msg = "losses dismissed"
+                else:
+                    opened, skipped, failed = reopen(center, recent_losses(read_record(center.sdir)[0], time.time()), False)
+                    first = (failed or skipped or [""])[0]
+                    view.msg = f"reopened {len(opened)} · skipped {len(skipped)} · failed {len(failed)}" + (f" · {first}" if first else "")
+            except (RuntimeError, OSError) as e:
+                view.msg = f"restore: {e}"
+            view.msg_at = time.time()
+            refresh_all()
         elif ch in (10, 13, curses.KEY_ENTER) and view.selected():
             try:
                 view.msg = center.jump(view.selected())
@@ -1536,13 +2032,15 @@ def main(argv: list[str]) -> int:
         if cmd == "snapshot" and argv[1:] == ["--json"]:
             print(json.dumps(Center(cfg).tick(), ensure_ascii=False, indent=1))
             return 0
+        if cmd == "restore":
+            return cmd_restore(cfg, argv[1:])
         if cmd == "jump" and len(argv) == 2:
             center = Center(cfg)
             print(center.jump(find_row(center.tick()["rows"], argv[1])))
             return 0
     except RuntimeError as e:
         die(str(e))
-    print("usage: agent-center [run|open|ensure|back -c <client>|new -c <client> <h|v|window> <path>|relayout <window>|stage|status-line|--version|snapshot --json|jump <id>]", file=sys.stderr)
+    print("usage: agent-center [run|open|ensure|back -c <client>|new -c <client> <h|v|window> <path>|relayout <window>|stage|status-line|--version|snapshot --json|jump <id>|restore [--list] [--since 2h] [name-or-id ...]]", file=sys.stderr)
     return 2
 
 
